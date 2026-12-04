@@ -103,6 +103,8 @@ Without `TEST_DATABASE_URL` and `TEST_REDIS_URL` the integration tests are skipp
 
 **Smoke test.** With the stack running (`docker compose up -d --wait`), `tests/smoke/smoke.sh` tries the main flow through the published ports, with the real Nextcloud. It reads the passwords from `.env` and needs curl and jq. It submits new content on every run, so it can run again on the same volumes.
 
+**Large files.** `tests/smoke/large-files.sh`, with the stack running, times the indexing of large files from their approval: a Markdown file with about 1 MB of text and a 5 MB PDF made mostly of images must be searchable within 60 seconds, and a 5 MB Markdown file that is all text shows how long the slowest case takes. It also shows librarian's memory. It needs python3 as well, takes a few minutes and deletes its files at the end. CI does not run it.
+
 **Contracts.** [`contracts/`](contracts) holds the example requests and answers of the internal calls between services. Both sides test against the same file.
 
 **CI** runs the same linters and tests, with the same tool versions, on every pull request. It also builds the images for amd64 and arm64, starts the compose stack and runs the smoke test (see [README section 9](README.md#9-continuous-integration)).
