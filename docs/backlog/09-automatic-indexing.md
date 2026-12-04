@@ -13,7 +13,7 @@ labels: "user-story,librarian"
 
 ## Acceptance criteria
 
-- [ ] **Given** a `file.published` event, **when** librarian consumes it, **then** the file is downloaded via WebDAV, its text extracted, chunked, embedded and searchable within 60 seconds (for documents under 5 MB).
+- [ ] **Given** a `file.published` event, **when** librarian consumes it, **then** the file is downloaded via WebDAV, its text extracted, chunked, embedded and searchable within 60 seconds (for documents under 5 MB with up to about 1 MB of text).
 - [ ] **Given** PDF, DOCX, Markdown or plain-text files, **when** they are indexed, **then** their text is extracted; unsupported types are recorded as `skipped`.
 - [ ] **Given** a file deleted or moved in the library, **when** librarian is informed, **then** its chunks are removed or updated.
 - [ ] **Given** an extraction failure, **when** it happens, **then** the document is marked `failed`, retried with back-off and visible in `GET /api/v1/documents?status=failed`.
