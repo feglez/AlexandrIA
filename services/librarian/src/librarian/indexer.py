@@ -45,8 +45,10 @@ RETRY_SECONDS = 30.0
 LEASE = timedelta(minutes=10)
 POLL_SECONDS = 2.0
 # Passages embedded in one call. Searches wait for the embedder, so a long
-# file must not keep it busy for long at a time.
-BATCH = 16
+# file must not keep it busy for long at a time. On a CPU small batches are
+# also faster: 4 passages a call embedded about a fifth faster than 16, and
+# 64 or 256 were slower still.
+BATCH = 4
 SUPPORTED = "Only PDF, DOCX, Markdown and plain text files are indexed"
 
 
