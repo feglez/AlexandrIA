@@ -8,10 +8,10 @@ then, and if this process dies the submission is taken again after that time.
 
 For each submission it moves the quarantined file into
 Library/<collection>/ with WebDAV MOVE (never overwriting: a taken name gets
-" (2)", " (3)", ...), records it in `library_files`, sets the status to
-`published`, emits `file.published` and notifies the member in Nextcloud. A
-failed attempt is retried with back-off; after MAX_ATTEMPTS the submission is
-`failed`.
+" (2)", " (3)", ..., shortened if needed to stay within Nextcloud's limit),
+records it in `library_files`, sets the status to `published`, emits
+`file.published` and notifies the member in Nextcloud. A failed attempt is
+retried with back-off; after MAX_ATTEMPTS the submission is `failed`.
 """
 
 import asyncio
@@ -27,7 +27,7 @@ from sqlalchemy import delete, or_, select, update
 
 from watchman import notifications
 from watchman.db.models import LibraryFile, StatusChange, Submission
-from watchman.files import FilesError
+from watchman.files import MAX_NAME_BYTES, FilesError
 from watchman.lifecycle import check_transition
 from watchman.resources import Resources
 
@@ -45,11 +45,19 @@ MAX_NAME_NUMBER = 20
 
 
 def target_names(filename: str) -> Iterator[str]:
-    """`report.pdf`, then `report (2).pdf`, `report (3).pdf`, ..."""
+    """`report.pdf`, then `report (2).pdf`, `report (3).pdf`, ...
+
+    When a numbered name would take more than MAX_NAME_BYTES, the part before
+    the extension loses characters at its end until it fits.
+    """
     yield filename
     name = PurePosixPath(filename)
     for number in range(2, MAX_NAME_NUMBER + 1):
-        yield f"{name.stem} ({number}){name.suffix}"
+        tail = f" ({number}){name.suffix}"
+        room = max(MAX_NAME_BYTES - len(tail.encode()), 0)
+        # Cut in bytes, then drop a character left in pieces.
+        stem = name.stem.encode()[:room].decode(errors="ignore")
+        yield stem + tail
 
 
 @dataclass(frozen=True)

@@ -51,6 +51,16 @@ def test_target_names() -> None:
     assert list(target_names("README"))[1] == "README (2)"
 
 
+def test_numbered_names_stay_within_250_bytes() -> None:
+    # 250 bytes, as "é" takes 2: the numbered names lose whole characters.
+    names = list(target_names("é" * 123 + ".pdf"))
+
+    assert names[1] == "é" * 121 + " (2).pdf"
+    assert names[-1] == "é" * 120 + " (20).pdf"
+    assert all(len(name.encode()) <= 250 for name in names)
+    assert list(target_names("a" * 246 + ".pdf"))[9] == "a" * 241 + " (10).pdf"
+
+
 async def test_publish(
     client: httpx.AsyncClient, resources: Resources, mocked: respx.MockRouter, mover: Mover
 ) -> None:
