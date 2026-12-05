@@ -4,7 +4,7 @@
 
 > Cloud-native business layer on top of a self-hosted **Nextcloud**, running on a **Raspberry Pi 4** as an on-premises private cloud (K3s).
 >
-> Lab project for *Cloud Computing: Fundamentals and Infrastructures* (2026-27). **Current status: Hito 2 - packaging, local environment and continuous integration.** Every component of section 4 runs in the local environment of section 7, except the answers to questions (`POST /questions`, issue #8), which are not implemented yet.
+> Lab project for *Cloud Computing: Fundamentals and Infrastructures* (2026-27). **Current status: Hito 2 - packaging, local environment and continuous integration.** Every component of section 4 runs in the local environment of section 7.
 
 ## Table of contents
 
@@ -235,7 +235,7 @@ flowchart TB
 | LLM runtime | [Ollama](https://ollama.com) (arm64) with a small multilingual instruct model (about 0.5-1.5B parameters, quantised, for example Qwen2.5 1.5B Instruct) | Generates answers from the passages retrieved by librarian; only reachable from librarian | Model files on the SSD volume |
 | observer | Python, FastAPI | Usage ledger, quotas, monthly cost-split reports | `observer` DB (usage events, aggregates, quotas, storage snapshots) |
 | PostgreSQL + pgvector | `pgvector/pgvector` image (pinned tag, e.g. `pg17`) | Relational persistence and vector similarity search; one database and one role per service | Volume on the SSD |
-| Redis | Official image | Nextcloud cache and file locking; event stream between services; question queue; short-lived auth cache | In memory (with persistence for the stream) |
+| Redis | Official image | Nextcloud cache and file locking; event stream between services; short-lived auth cache | In memory (with persistence for the stream) |
 | Tailscale operator and ingress proxy | Tailscale Kubernetes operator (replaces the Traefik ingress that K3s installs by default) | Public HTTPS entry point through Funnel, TLS termination inside the cluster and path routing to Nextcloud or to each service; `/internal/*` is never exposed | — |
 
 **Nextcloud accounts used by the services.** Services act on Nextcloud through a dedicated service account that owns the `Library` and quarantine folders. Sending notifications and registering webhooks require Nextcloud admin rights, so this account is an admin and its app password is stored as a Kubernetes Secret. observer only reads other members' storage usage, so it uses a separate account that is a *group sub-admin* of the members' group (least privilege).
@@ -279,7 +279,7 @@ Nextcloud delivers webhooks from background jobs (every ~5 minutes with cron, or
 }
 ```
 
-watchman emits `file.published` once the file is in the library, with the curator who approved it as `actor` (`watchman` when the moderation policy approved it automatically). `submission.decided` has the curator as `actor`, and its `data` holds `submission_id`, `decision` (`approved` or `rejected`), `reason`, `filename`, `collection` and `submitted_by`. librarian emits `search.performed` for every search that gets an answer, with the member who searched as `actor`; its `data` holds `k`, `collection` and the number of `results`, but not the query.
+watchman emits `file.published` once the file is in the library, with the curator who approved it as `actor` (`watchman` when the moderation policy approved it automatically). `submission.decided` has the curator as `actor`, and its `data` holds `submission_id`, `decision` (`approved` or `rejected`), `reason`, `filename`, `collection` and `submitted_by`. librarian emits `search.performed` for every search that gets an answer, with the member who searched as `actor`; its `data` holds `k`, `collection` and the number of `results`, but not the query. It emits `question.answered` for every question it answers (also when the answer is that the information was not found), with the member who asked as `actor`, even though the answer comes later; its `data` holds `question_id`, `collection` and the number of `sources`, but not the question. A question that fails emits nothing.
 
 watchman emits `file.renamed` and `file.removed` when Nextcloud's webhooks tell it that a file it published was moved or deleted; a folder counts for every published file inside it, and a file moved out of the collections of the library counts as removed. Their `data` holds `file_id`, `path` (the new one for `file.renamed`, which also has `old_path`), `collection`, `size_bytes`, `submitted_by` and `submission_id`, and their `actor` is the Nextcloud account that made the change. Changes to other files, like watchman's own moves out of the quarantine, emit nothing.
 
@@ -484,7 +484,7 @@ Each `PUT` stores a new version with the curator who saved it, and the latest ve
 | `POST` | `/reindex` | curator | Start a full or per-collection re-index job (`202` with job id) |
 | `GET` | `/reindex/{job_id}` | curator | Re-index job progress |
 
-`POST /questions` - request `{ "question": "When does the washing machine warranty expire?", "collection": "Manuals" }` → `202 Accepted` `{ "id": "q_01JB9C4N2M", "status": "queued" }`
+`POST /questions` - request `{ "question": "When does the washing machine warranty expire?", "collection": "Manuals" }` → `202 Accepted`, with the question as `GET /questions/{id}` returns it (`"status": "queued"`, no answer yet) and its address in the `Location` header.
 
 `GET /questions/q_01JB9C4N2M` → `200 OK`
 
@@ -493,6 +493,7 @@ Each `PUT` stores a new version with the curator who saved it, and the latest ve
   "id": "q_01JB9C4N2M",
   "status": "answered",
   "question": "When does the washing machine warranty expire?",
+  "collection": "Manuals",
   "answer": "The warranty lasts three years from the date of purchase (12 March 2026), so it expires on 12 March 2029.",
   "sources": [
     {
@@ -509,10 +510,17 @@ Each `PUT` stores a new version with the curator who saved it, and the latest ve
     }
   ],
   "model": "qwen2.5:1.5b",
+  "error": null,
   "asked_at": "2026-10-19T18:02:11Z",
   "answered_at": "2026-10-19T18:03:05Z"
 }
 ```
+
+`question` must have 3 to 500 characters once the spaces at either end are removed, and `collection` is optional; otherwise the answer is `422` with the validation errors. Only the member who asked can read a question: anyone else, curators included, gets `404`.
+
+**Answers.** Questions wait in librarian's database and are answered one at a time, in the order they were asked, even with several librarian replicas: the replica that writes an answer holds a PostgreSQL advisory lock, and the others wait for it. For each question librarian takes the 5 passages closest to it, as a search does (so only indexed documents, never files in quarantine or rejected ones, and only from `collection` if it is given), and sends them to the language model (Ollama with `OLLAMA_MODEL`, 7.5), numbered and with their path, followed by the question. The prompt tells the model to use only these passages, to answer in the language of the question, and to reply in JSON: whether the passages answer the question, the answer, and the numbers of the passages it comes from. Ollama makes the model follow that JSON schema. Those passages are the `sources` (all of them if the model names none), each with a `snippet` and the `url` of its file. When the passages do not answer the question, librarian writes the answer itself: "The library's documents do not have this information.", with no sources. When there are no passages at all (an empty collection, for example), it gives that answer without asking the model, and `model` is `null`.
+
+The status goes from `queued` to `answering`, and then to `answered`, or to `failed` with the `error` when the model gives no answer: it is not running (without the `llm` profile, 7.5), it takes longer than 5 minutes, or its reply cannot be read. A failed question is not tried again; the member can ask it again. If librarian stops while it writes an answer, the question goes back to the queue, in its place. Every answered question counts as one question of the member (4.3), and a failed one does not. On a recent laptop with `qwen2.5:1.5b`, an answer takes a few seconds once the model is loaded.
 
 `GET /search?q=when does the washing machine warranty expire&k=3` → `200 OK`
 
@@ -705,7 +713,7 @@ The Nextcloud web interface is at <http://localhost:8080>, and the services at `
 | `nextcloud-cron` | `nextcloud:35.0.3-apache` | backend | none | Runs Nextcloud's background jobs every 5 minutes |
 | `nextcloud-webhooks` | `nextcloud:35.0.3-apache` | backend | none | Runs Nextcloud's webhook calls (`occ background-job:worker` for the `WebhookCall` jobs) as soon as they are queued, so a file moved or deleted in Nextcloud reaches watchman within seconds instead of at the next cron run |
 | `bootstrap` | watchman image, `python -m watchman.bootstrap` | backend | none | One-shot job: creates `Library` with one folder per collection and `Quarantine`, shares `Library` read-only with the `members` group, makes `observer` a sub-admin of `members` and registers watchman's internal webhook for moved and deleted files, with `WEBHOOK_SECRET`. It checks what already exists, so it runs on every start |
-| `ollama` | `ollama/ollama:0.40.16` | backend, egress | none | LLM runtime (profile `llm`) |
+| `ollama` | `ollama/ollama:0.40.16` | backend, egress | none | LLM runtime (profile `llm`): writes the answers to the questions that librarian sends it |
 | `ollama-pull` | `ollama/ollama:0.40.16` | backend | none | One-shot job (profile `llm`): downloads `OLLAMA_MODEL` into the `ollama-models` volume if it is not there yet |
 | `watchman` | built from `services/watchman` | frontend, backend | `127.0.0.1:8081` | Curation workflow |
 | `librarian` | built from `services/librarian` | frontend, backend | `127.0.0.1:8082` | RAG and semantic search |
@@ -741,9 +749,9 @@ Compose prefixes them with the project name (`alexandria_postgres-data`, ...). T
 
 Every setting comes from `.env`, a copy of [`.env.example`](.env.example). It only holds placeholders (`change-me-...`) for local use, and compose stops with an error if a required variable is missing. Passwords may only contain letters, digits, `-` and `_` because some of them go inside URLs, and Nextcloud needs at least 10 characters.
 
-- `COMPOSE_PROFILES=llm` includes Ollama in the default start. To run without the language model, use `COMPOSE_PROFILES= docker compose up -d --wait` or leave the variable empty in `.env`. librarian starts anyway, because its dependency on `ollama-pull` is marked `required: false`.
+- `COMPOSE_PROFILES=llm` includes Ollama in the default start. To run without the language model, use `COMPOSE_PROFILES= docker compose up -d --wait` or leave the variable empty in `.env`. librarian starts anyway, because its dependency on `ollama-pull` is marked `required: false`, and every question that needs the model then fails (5.3).
 - `IMAGE_TAG=dev` makes compose build the service images locally and tag them `ghcr.io/feglez/alexandria-<service>:dev`.
-- `OLLAMA_MODEL` (default `qwen2.5:1.5b`) and `LIBRARY_COLLECTIONS` (the top-level folders of the library).
+- `OLLAMA_MODEL` (default `qwen2.5:1.5b`): the model that `ollama-pull` downloads and librarian answers questions with. `LIBRARY_COLLECTIONS`: the top-level folders of the library.
 - `OBSERVER_INTERNAL_TOKEN`: the token watchman sends with observer's internal quota check (5.4).
 - `WEBHOOK_SECRET`: the secret Nextcloud sends with its webhook calls to watchman's internal port (4.3). `bootstrap` gives it to Nextcloud every time it runs.
 - `MONTHLY_COST_EUR` (default 5.40): the running cost of the platform each month, which observer's report splits among the members (5.4).
@@ -869,9 +877,9 @@ A new push to a pull request cancels the run that was in progress for it. Runs o
 | Job | What it does |
 |---|---|
 | `lint` | `ruff check` and `ruff format --check` on `services/`, hadolint on the three Dockerfiles, and `docker compose config` with a copy of `.env.example` |
-| `test` | One job per service. It installs the locked dependencies with `uv sync --locked` and runs the unit and integration tests with pytest. PostgreSQL with pgvector and Redis run as service containers, from the same images as in `compose.yaml`. Nextcloud is mocked. librarian's relevance tests search a small library in Spanish and English with the real embedding model, which is downloaded once and then restored from the Actions cache |
+| `test` | One job per service. It installs the locked dependencies with `uv sync --locked` and runs the unit and integration tests with pytest. PostgreSQL with pgvector and Redis run as service containers, from the same images as in `compose.yaml`. Nextcloud and Ollama are mocked. librarian's relevance tests search a small library in Spanish and English with the real embedding model, which is downloaded once and then restored from the Actions cache |
 | `build` | One job per service and architecture. It builds the image for `linux/amd64` on an x64 runner and for `linux/arm64` on an Arm runner, with a layer cache per service and architecture. On `main` and on tags it also pushes the image to GHCR by digest, without a tag |
-| `smoke` | Starts the local environment of section 7 from a clean checkout: `cp .env.example .env` and `docker compose up -d --build --wait`, without the `llm` profile. It fails if an image does not build, a container does not become healthy or the `bootstrap` job fails. Then it requests Nextcloud's `status.php` and each service's `/healthz` through the published ports, and runs [`tests/smoke/smoke.sh`](tests/smoke/smoke.sh): a curator sets the members' quotas, files are submitted through watchman, a curator approves one (it must appear in the library) and rejects another, the member follows both and gets a Nextcloud notification for each, withdraws a third one, a curator reads the moderation policy and saves it as a new version, a trusted member's file is published without a curator, and while observer is stopped the next one waits for a curator, the member searches the library (the answer's fields, a collection filter and invalid queries), librarian indexes the published file within 60 seconds of the approval and another member finds it by its meaning, a file in quarantine is not found, a published PDF that cannot be read is listed as `failed` for the curators, observer adds the published file, the accepted submissions and the searches to the member's usage, only a curator sees everyone's usage, a file over the submitter's quota is rejected, observer's internal port is not published, a curator gets last month's cost-split report, and the published file is moved to another collection in Nextcloud (the index follows it), re-indexed by a curator and deleted in Nextcloud (it leaves the index and the member's contribution). Each result is checked in Nextcloud, PostgreSQL and Redis |
+| `smoke` | Starts the local environment of section 7 from a clean checkout: `cp .env.example .env` and `docker compose up -d --build --wait`, without the `llm` profile. It fails if an image does not build, a container does not become healthy or the `bootstrap` job fails. Then it requests Nextcloud's `status.php` and each service's `/healthz` through the published ports, and runs [`tests/smoke/smoke.sh`](tests/smoke/smoke.sh): a curator sets the members' quotas, files are submitted through watchman, a curator approves one (it must appear in the library) and rejects another, the member follows both and gets a Nextcloud notification for each, withdraws a third one, a curator reads the moderation policy and saves it as a new version, a trusted member's file is published without a curator, and while observer is stopped the next one waits for a curator, the member searches the library (the answer's fields, a collection filter and invalid queries), librarian indexes the published file within 60 seconds of the approval and another member finds it by its meaning, the member asks a question about it, which fails because there is no language model in CI, and nobody else can read it, a question about a collection without documents is answered that the information was not found, a file in quarantine is not found, a published PDF that cannot be read is listed as `failed` for the curators, observer adds the published file, the accepted submissions, the searches and the answered questions to the member's usage, only a curator sees everyone's usage, a file over the submitter's quota is rejected, observer's internal port is not published, a curator gets last month's cost-split report, and the published file is moved to another collection in Nextcloud (the index follows it), re-indexed by a curator and deleted in Nextcloud (it leaves the index and the member's contribution). Each result is checked in Nextcloud, PostgreSQL and Redis |
 | `publish` | Only on `main` and on tags, once the four jobs above have passed. One job per service: it joins the two images pushed by `build` into one multi-arch image and gives it its tags (9.3) |
 | `ci-ok` | Fails unless every other job succeeded (`publish` is skipped on pull requests). It is the only status check that the `main` ruleset requires, so the ruleset does not depend on the names of the matrix jobs |
 
