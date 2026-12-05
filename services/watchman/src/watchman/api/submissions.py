@@ -28,7 +28,7 @@ from watchman.api.collections import library_collections
 from watchman.auth import CurrentUser, User
 from watchman.db.models import LibraryFile, StatusChange, Submission
 from watchman.db.session import DbSession
-from watchman.files import FilesError, NextcloudFiles
+from watchman.files import MAX_NAME_BYTES, FilesError, NextcloudFiles
 from watchman.lifecycle import check_transition
 from watchman.mover import ACTOR as WATCHMAN
 from watchman.policy import ActivePolicy, Policy
@@ -42,7 +42,6 @@ router = APIRouter(prefix="/api/v1", tags=["submissions"])
 # Room for the multipart boundaries and the other form fields.
 FORM_OVERHEAD_BYTES = 64 * 1024
 MAX_NOTE_LENGTH = 1000
-MAX_FILENAME_LENGTH = 250
 
 # The form is read by hand (after the credentials are checked), so describe it
 # for the OpenAPI document.
@@ -205,8 +204,14 @@ def clean_filename(raw: str | None) -> str:
         raise invalid("file", "The file has no name.")
     if any(unicodedata.category(char).startswith("C") for char in name):
         raise invalid("file", "The file name contains control characters.")
-    if len(name) > MAX_FILENAME_LENGTH:
-        raise invalid("file", f"The file name is longer than {MAX_FILENAME_LENGTH} characters.")
+    # Counted in bytes, as Nextcloud does: never fewer than the characters.
+    size = len(name.encode())
+    if size > MAX_NAME_BYTES:
+        raise invalid(
+            "file",
+            f"The file name takes {size} bytes in UTF-8, over the limit of {MAX_NAME_BYTES}"
+            " (a letter with an accent takes 2 bytes).",
+        )
     return name
 
 
