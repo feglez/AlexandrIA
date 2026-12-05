@@ -3,8 +3,8 @@
 1. Apply the database migrations.
 2. Load the embedding model.
 3. Serve the API on PUBLIC_PORT, and run the consumer of the domain events,
-   the indexer and the reconciliation with the library. Scaling is done by
-   running more containers.
+   the indexer, the reconciliation with the library and the answerer of
+   questions. Scaling is done by running more containers.
 """
 
 import asyncio
@@ -15,6 +15,7 @@ from collections.abc import Iterator
 
 import uvicorn
 
+from librarian.answerer import Answerer
 from librarian.app import create_public_app
 from librarian.config import Settings
 from librarian.consumer import EventConsumer
@@ -61,6 +62,7 @@ async def serve(settings: Settings, embedder: Embedder) -> None:
         asyncio.create_task(EventConsumer(resources).run(), name="consumer"),
         asyncio.create_task(Indexer(resources).run(), name="indexer"),
         asyncio.create_task(Reconciler(resources).run(), name="reconciler"),
+        asyncio.create_task(Answerer(resources).run(), name="answerer"),
     ]
     try:
         await server.serve()
