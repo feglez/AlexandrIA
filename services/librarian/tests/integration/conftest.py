@@ -114,7 +114,7 @@ async def resources(
     )
     resources = Resources.from_settings(settings, embedder)
     async with resources.engine.begin() as connection:
-        await connection.execute(text("TRUNCATE documents, chunks, reindex_jobs"))
+        await connection.execute(text("TRUNCATE documents, chunks, reindex_jobs, questions"))
     yield resources
     await resources.redis.delete(settings.events_stream)
     await resources.aclose()

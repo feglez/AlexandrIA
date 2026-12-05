@@ -1,6 +1,7 @@
 """Database tables (SQLAlchemy declarative models)."""
 
 from datetime import datetime
+from typing import Any
 
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
@@ -15,6 +16,7 @@ from sqlalchemy import (
     func,
     text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.types import DateTime
 
@@ -35,6 +37,8 @@ DIMENSIONS = 384
 DOCUMENT_STATUSES = ("pending", "indexed", "failed", "skipped")
 # State of a re-index job.
 JOB_STATUSES = ("queued", "running", "done", "failed")
+# State of a member's question (README section 5.3).
+QUESTION_STATUSES = ("queued", "answering", "answered", "failed")
 
 
 class Base(DeclarativeBase):
@@ -118,3 +122,37 @@ class Chunk(Base):
     ord: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
     text: Mapped[str] = mapped_column(Text)
     embedding: Mapped[list[float]] = mapped_column(Vector(DIMENSIONS))
+
+
+class Question(Base):
+    """A member's question about the library, and its answer.
+
+    Questions wait with status "queued" and are answered one at a time, the
+    oldest first (librarian.answerer).
+    """
+
+    __tablename__ = "questions"
+    __table_args__ = (
+        CheckConstraint(_one_of("status", QUESTION_STATUSES), name="status"),
+        # The queue: the queued questions in the order they were asked.
+        Index("ix_questions_status_asked_at", "status", "asked_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(30), primary_key=True)
+    asked_by: Mapped[str] = mapped_column(Text)
+    question: Mapped[str] = mapped_column(Text)
+    # Only passages of this collection are used; of any collection without it.
+    collection: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(20))
+    answer: Mapped[str | None] = mapped_column(Text)
+    # The passages the answer comes from, as they were when it was written:
+    # [{"document_id", "path", "file_id", "snippet"}].
+    sources: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONB)
+    # The language model that wrote the answer; None when librarian wrote it
+    # (no passages to answer from).
+    model: Mapped[str | None] = mapped_column(Text)
+    # Why the question could not be answered.
+    error: Mapped[str | None] = mapped_column(Text)
+    asked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    answered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
