@@ -137,6 +137,23 @@ indexed() {
 # gone FILE_ID: is the file out of librarian's index?
 gone() { [[ -z $(query "SELECT id FROM documents WHERE file_id = $1" librarian) ]]; }
 
+# answered QUESTION_ID: has alice's question left the queue (answered or
+# failed)? Leaves the question in $body.
+answered() {
+    local status
+    curl -sS -o "$body" -u "$ALICE" "$QUESTIONS/$1" && status=$(jq -r .status "$body") &&
+        [[ $status == answered || $status == failed ]]
+}
+
+# ask JSON: alice asks a question; prints its id.
+ask() {
+    expect 202 -u "$ALICE" -D "$work/headers" "${json[@]}" -d "$1" "$QUESTIONS"
+    [[ $(field .status) == queued ]] || fail "the question is not queued"
+    grep -qix "location: /api/v1/questions/$(field .id)" <(tr -d '\r' < "$work/headers") ||
+        fail "the answer has no Location header for the question"
+    field .id
+}
+
 # job_done JOB_ID: has the re-index job finished? Leaves the job in $body.
 job_done() {
     curl -sS -o "$body" -u "$CAROL" "$LIBRARIAN_URL/api/v1/reindex/$1" &&
@@ -162,6 +179,7 @@ observer_up() {
 
 run_id="$(date -u +%Y%m%d%H%M%S)-$RANDOM$RANDOM"
 LIBRARY="$DAV/alexandria/Library"
+QUESTIONS="$LIBRARIAN_URL/api/v1/questions"
 # What alice's file says, and a question about it with none of its words.
 LIGHTHOUSE="The lighthouse keeper rows to the island every morning to feed the seagulls."
 SEAGULLS="q=who gives food to the birds near the coast"
@@ -200,6 +218,7 @@ usage "$ALICE"
 contributed=$(field .library_contribution.used_bytes)
 submitted=$(field .submissions.this_period)
 searched=$(field .searches.this_period)
+asked=$(field .questions.this_period)
 storage=$(field .personal_storage.used_bytes)
 expect 200 -u "$ALICE" -H "OCS-APIRequest: true" \
     "$NEXTCLOUD_URL/ocs/v2.php/cloud/users/alice?format=json"
@@ -352,6 +371,49 @@ expect 200 -u "$ALICE" "$LIBRARIAN_URL/api/v1/documents/$document"
 [[ $(field .status) == indexed ]] || fail "status is not indexed"
 [[ $(field .path) == "Library/Manuals/$name" ]] || fail "wrong path"
 [[ $(field .chunks) -ge 1 ]] || fail "the document has no passages"
+
+# Without the "llm" profile (in CI) there is no language model: the question
+# fails, and only questions that need no model get an answer.
+step "alice asks a question about her file"
+question=$(ask '{"question": "Who feeds the seagulls every morning?", "collection": "Manuals"}')
+echo "question $question"
+expect 404 -u "$BOB" "$QUESTIONS/$question"
+expect 404 -u "$CAROL" "$QUESTIONS/$question"
+expect 401 "$QUESTIONS/$question"
+expect 422 -u "$ALICE" "${json[@]}" -d '{"question": "ab"}' "$QUESTIONS"
+[[ $(field '.errors[0].loc | join(".")') == body.question ]] ||
+    fail "the error is not about question"
+
+step "librarian answers it from alice's file, or says the language model is not available"
+wait_for $(($(date +%s) + 180)) "alice's question is still waiting after 180 s" answered "$question"
+jq -c '{status, answer, sources: [.sources[].path], model, error, asked_at, answered_at}' "$body"
+if [[ -n $(docker compose ps -q --status running ollama 2> /dev/null) ]]; then
+    [[ $(field .status) == answered ]] || fail "the question was not answered"
+    jq -e --arg path "Library/Manuals/$name" \
+        --arg url "${PUBLIC_BASE_URL:-http://localhost:8080}/f/$file_id" '
+        any(.sources[]; .path == $path and .url == $url
+            and (.snippet | contains("lighthouse keeper")))' "$body" > /dev/null ||
+        fail "alice's file is not among the sources"
+    counted=2
+else
+    [[ $(field .status) == failed ]] || fail "status is not failed"
+    [[ $(field .error) == "The language model is not available: "* ]] || fail "wrong error"
+    counted=1
+fi
+
+step "A question about a collection without documents is answered: not found"
+question=$(ask "{\"question\": \"Who feeds the seagulls?\", \"collection\": \"Empty-$run_id\"}")
+wait_for $(($(date +%s) + 60)) "the question is still waiting after 60 s" answered "$question"
+jq -e --arg answer "The library's documents do not have this information." '
+    .status == "answered" and .answer == $answer and .sources == [] and .model == null' \
+    "$body" > /dev/null || fail "the answer does not say that the information was not found"
+
+# A failed question does not count.
+step "observer counts alice's answered questions"
+drained
+usage "$ALICE"
+[[ $(field .questions.this_period) == $((asked + counted)) ]] ||
+    fail "questions this month are not $((asked + counted))"
 
 step "The same content again is a duplicate"
 cp "$work/$name" "$work/copy-$name"

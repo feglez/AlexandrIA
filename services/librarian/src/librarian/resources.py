@@ -18,6 +18,7 @@ from librarian.config import Settings
 from librarian.embeddings import Embedder
 from librarian.events import EventPublisher
 from librarian.library import LibraryFiles
+from librarian.llm import LanguageModel
 
 
 def nextcloud_client(settings: Settings) -> httpx.AsyncClient:
@@ -42,9 +43,12 @@ class Resources:
     embedder: Embedder
     events: EventPublisher
     library: LibraryFiles
+    llm: LanguageModel
     # Set when documents are queued, so the indexer does not wait for its
     # next poll.
     indexer_wakeup: asyncio.Event = field(default_factory=asyncio.Event)
+    # Set when a member asks a question, for the same reason.
+    answerer_wakeup: asyncio.Event = field(default_factory=asyncio.Event)
 
     @classmethod
     def from_settings(cls, settings: Settings, embedder: Embedder) -> "Resources":
@@ -67,9 +71,11 @@ class Resources:
                 settings.nextcloud_service_password,
                 settings.library_folder,
             ),
+            llm=LanguageModel.from_settings(settings),
         )
 
     async def aclose(self) -> None:
+        await self.llm.aclose()
         await self.nextcloud.aclose()
         await self.redis.aclose()
         await self.engine.dispose()

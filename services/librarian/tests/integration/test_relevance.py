@@ -1,4 +1,5 @@
-"""Relevance of the search with the real embedding model.
+"""Relevance of the search with the real embedding model, also for the
+passages that the language model gets with a question (stubbed here).
 
 The model is the one baked into the image. fastembed loads it from
 FASTEMBED_CACHE_PATH, or from a folder in the system's temporary directory,
@@ -14,13 +15,16 @@ from collections.abc import Iterator
 
 import httpx
 import pytest
+import respx
 from fastembed import TextEmbedding
 
+from librarian.answerer import Answerer
 from librarian.config import Settings
 from librarian.embeddings import Embedder, FastEmbedEmbedder
 from librarian.resources import Resources
 from tests.corpus import DOCUMENTS, QUERIES
 from tests.integration.conftest import ALICE, index
+from tests.ollama import FakeOllama, question_of
 
 pytestmark = pytest.mark.usefixtures("mocked")
 
@@ -70,3 +74,27 @@ async def test_finds_the_document_with_the_same_meaning(
     assert everywhere[0] == expected
     assert in_collection[0] == expected
     assert all(path.split("/")[1] == collection for path in in_collection)
+
+
+@pytest.mark.usefixtures("library")
+async def test_questions_get_the_document_with_the_same_meaning_first(
+    client: httpx.AsyncClient, resources: Resources, mocked: respx.MockRouter
+) -> None:
+    ollama = FakeOllama()
+    mocked.post(f"{resources.settings.ollama_url}/api/chat").mock(side_effect=ollama.chat)
+    asked = {}
+    for question, expected in QUERIES.items():
+        response = await client.post("/api/v1/questions", json={"question": question}, auth=ALICE)
+        asked[response.json()["id"]] = expected
+
+    answerer = Answerer(resources)
+    while await answerer.answer_next():
+        pass
+
+    assert [question_of(body) for body in ollama.requests] == list(QUERIES)
+    for body, expected in zip(ollama.requests, QUERIES.values(), strict=True):
+        assert body["messages"][1]["content"].startswith(f"Passages:\n\n[1] {expected}\n")
+    # The fake model answers from passage 1, the closest one.
+    for question_id, expected in asked.items():
+        response = await client.get(f"/api/v1/questions/{question_id}", auth=ALICE)
+        assert [source["path"] for source in response.json()["sources"]] == [expected]

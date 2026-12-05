@@ -38,3 +38,9 @@ class Settings(BaseSettings):
     # soon to try again when Nextcloud does not answer.
     reconcile_seconds: float = 900.0
     reconcile_retry_seconds: float = 60.0
+
+    # Language model that writes the answers to questions (Ollama), and how
+    # long one answer may take: on a small machine it can take minutes.
+    ollama_url: str = "http://ollama:11434"
+    ollama_model: str = "qwen2.5:1.5b"
+    ollama_timeout_seconds: float = 300.0
