@@ -3,6 +3,7 @@ and Redis. Nextcloud and observer are mocked with respx."""
 
 import hashlib
 import json
+import unicodedata
 
 import httpx
 import pytest
@@ -238,6 +239,44 @@ async def test_path_in_the_file_name_is_dropped(
     assert put.url.path == f"{DAV_PATH}/Quarantine/{submission_id}/warranty.pdf"
 
 
+# Nextcloud's limit is 250 bytes: "é" takes 2 of them.
+LONGEST_NAME = "é" * 123 + ".pdf"
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [LONGEST_NAME, unicodedata.normalize("NFD", LONGEST_NAME)],
+    ids=["composed", "decomposed"],
+)
+async def test_file_name_of_250_bytes(
+    client: httpx.AsyncClient, resources: Resources, mocked: respx.MockRouter, filename: str
+) -> None:
+    response = await submit(client, filename=filename)
+
+    assert response.status_code == 202
+    body = response.json()
+    assert body["filename"] == LONGEST_NAME
+    put = mocked["put"].calls.last.request
+    assert put.url.path == f"{DAV_PATH}/Quarantine/{body['id']}/{LONGEST_NAME}"
+
+
+async def test_file_name_over_250_bytes(
+    client: httpx.AsyncClient, resources: Resources, mocked: respx.MockRouter
+) -> None:
+    # 128 characters, but 252 bytes.
+    response = await submit(client, filename="é" * 124 + ".pdf")
+
+    assert response.status_code == 422
+    error = response.json()["errors"][0]
+    assert error["loc"] == ["body", "file"]
+    assert error["msg"] == (
+        "The file name takes 252 bytes in UTF-8, over the limit of 250"
+        " (a letter with an accent takes 2 bytes)."
+    )
+    assert await stored(resources) == []
+    assert not mocked["put"].called
+
+
 @pytest.mark.parametrize(
     ("fields", "location"),
     [
@@ -245,9 +284,17 @@ async def test_path_in_the_file_name_is_dropped(
         ({"collection": ""}, "collection"),
         ({"filename": "..", "collection": "Manuals"}, "file"),
         ({"filename": "bad‮gpj.pdf", "collection": "Manuals"}, "file"),
+        ({"filename": "a" * 247 + ".pdf", "collection": "Manuals"}, "file"),
         ({"content": b"", "collection": "Manuals"}, "file"),
     ],
-    ids=["unknown-collection", "no-collection", "dot-dot", "control-character", "empty"],
+    ids=[
+        "unknown-collection",
+        "no-collection",
+        "dot-dot",
+        "control-character",
+        "name-over-250-bytes",
+        "empty",
+    ],
 )
 async def test_invalid_form(
     client: httpx.AsyncClient,
@@ -263,6 +310,7 @@ async def test_invalid_form(
     assert body["type"] == "https://alexandria.test/problems/validation-error"
     assert body["errors"][0]["loc"] == ["body", location]
     assert await stored(resources) == []
+    assert not mocked["put"].called
 
 
 async def test_missing_file(

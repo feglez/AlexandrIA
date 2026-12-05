@@ -27,6 +27,8 @@ FILE_ID_BODY = (
     "<d:prop><oc:fileid/></d:prop></d:propfind>"
 )
 UPLOAD_TIMEOUT = httpx.Timeout(60.0, connect=5.0)
+# Nextcloud refuses a file name that takes more than 250 bytes in UTF-8.
+MAX_NAME_BYTES = 250
 
 
 class FilesError(Exception):

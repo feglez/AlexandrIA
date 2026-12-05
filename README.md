@@ -408,7 +408,7 @@ The platform runs on a **Raspberry Pi 4 Model B (8 GB)** with a **USB SSD** for 
 }
 ```
 
-Each check gives `pass` or `fail`. The quota check can also be `unavailable` (observer did not answer in time, so the submission waits for a curator and is never approved automatically) or `skipped` (another check already failed). When a check fails, the submission is stored as `rejected` and the answer is `422` with its `submission_id`, the `checks` and a machine-readable `reason`. If several checks fail, the reason is the first one in this list: `file_too_large`, `blocked_type`, `mime_mismatch` (the content does not match the extension), `duplicate` (with `existing_path`), `quota_exceeded`. A request whose `Content-Length` is far over the size limit gets `413` before its body is read.
+Each check gives `pass` or `fail`. The quota check can also be `unavailable` (observer did not answer in time, so the submission waits for a curator and is never approved automatically) or `skipped` (another check already failed). When a check fails, the submission is stored as `rejected` and the answer is `422` with its `submission_id`, the `checks` and a machine-readable `reason`. If several checks fail, the reason is the first one in this list: `file_too_large`, `blocked_type`, `mime_mismatch` (the content does not match the extension), `duplicate` (with `existing_path`), `quota_exceeded`. A request whose `Content-Length` is far over the size limit gets `413` before its body is read. The file name may take up to 250 bytes in UTF-8 (Nextcloud's limit), so a name with accents can have fewer than 250 characters; a longer name gets `422` with the validation errors.
 
 When every check passes, the submission is `pending_review`, or `approved` straight away if the policy's auto-approve rule matches (see `PUT /policies` below): the answer is still `202`, and watchman publishes the file as if a curator had approved it.
 
@@ -436,7 +436,7 @@ Only the member who submitted it and the curators can see it; anyone else gets `
 
 `DELETE /submissions/{id}` → `204 No Content`: the member withdraws a submission that is still `pending_review`. The quarantined file is deleted, and the history records `pending_review → withdrawn` with the member as the actor. Any other status gets `409` with the submission's `current_status`, a curator who did not submit it gets `403` and anyone else `404`.
 
-`POST /submissions/{id}/approve` → `200 OK` with the submission, now `approved`. watchman then moves the file in the background with WebDAV `MOVE` into `Library/<collection>/`, never overwriting a file: if the name is taken, it adds ` (2)`, ` (3)`, ... before the extension. It records the file, sets the status to `published` and emits `file.published`. A failed move is retried with growing pauses; after 5 attempts the submission is `failed`, and approving it again starts over.
+`POST /submissions/{id}/approve` → `200 OK` with the submission, now `approved`. watchman then moves the file in the background with WebDAV `MOVE` into `Library/<collection>/`, never overwriting a file: if the name is taken, it adds ` (2)`, ` (3)`, ... before the extension, shortening the name if the result would be over 250 bytes. It records the file, sets the status to `published` and emits `file.published`. A failed move is retried with growing pauses; after 5 attempts the submission is `failed`, and approving it again starts over.
 
 `POST /submissions/{id}/reject` - request:
 

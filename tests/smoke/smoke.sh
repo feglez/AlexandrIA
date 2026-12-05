@@ -564,13 +564,32 @@ expect 422 -u "$ALICE" -F "file=@$work/fake.pdf" -F collection=Manuals \
 [[ $(field .reason) == mime_mismatch ]] || fail "reason is not mime_mismatch"
 field .submission_id > /dev/null
 
-# Accepted: the published, the rejected and the withdrawn file. The duplicate
-# and the file whose content does not match were rejected by the checks.
+# Nextcloud takes file names of up to 250 bytes, and "é" takes 2.
+step "A file name over 250 bytes is refused, and one of 250 bytes is stored"
+printf 'A file with a long name, run %s.\n' "$run_id" > "$work/long.txt"
+long_name=$(printf 'é%.0s' {1..124}).txt
+expect 422 -u "$ALICE" -F "file=@$work/long.txt;filename=$long_name" -F collection=Manuals \
+    "$WATCHMAN_URL/api/v1/submissions"
+[[ $(field '.errors[0].loc[1]') == file ]] || fail "the error is not about the file"
+long_name=$(printf 'é%.0s' {1..123}).txt
+[[ $(printf %s "$long_name" | wc -c) == 250 ]] || fail "the name does not take 250 bytes"
+expect 202 -u "$ALICE" -F "file=@$work/long.txt;filename=$long_name" -F collection=Manuals \
+    "$WATCHMAN_URL/api/v1/submissions"
+[[ $(field .filename) == "$long_name" ]] || fail "the file name changed"
+long_id=$(field .id)
+expect 207 -X PROPFIND -H "Depth: 0" -u "$SERVICE" \
+    "$DAV/alexandria/Quarantine/$long_id/$(jq -rn --arg name "$long_name" '$name | @uri')"
+# Withdrawn, so pending submissions do not pile up over many runs.
+expect 204 -u "$ALICE" -X DELETE "$WATCHMAN_URL/api/v1/submissions/$long_id"
+
+# Accepted: the published, the rejected and the withdrawn file, and the one
+# with the long name. The duplicate, the file whose content does not match and
+# the name over 250 bytes were refused.
 step "observer counts alice's accepted submissions"
 drained
 usage "$ALICE"
-[[ $(field .submissions.this_period) == $((submitted + 3)) ]] ||
-    fail "submissions this month are not $((submitted + 3))"
+[[ $(field .submissions.this_period) == $((submitted + 4)) ]] ||
+    fail "submissions this month are not $((submitted + 4))"
 
 step "Members cannot see the usage of others"
 expect 403 -u "$BOB" "$OBSERVER_URL/api/v1/usage"
