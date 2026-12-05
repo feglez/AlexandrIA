@@ -268,6 +268,10 @@ services:
       # Reads the files of the library to index them.
       NEXTCLOUD_SERVICE_USER: alexandria
       NEXTCLOUD_SERVICE_PASSWORD: ${ALEXANDRIA_SERVICE_PASSWORD}
+      # Answers questions with the model that ollama-pull downloads. Without
+      # the "llm" profile there is no model, and the questions that need it fail.
+      OLLAMA_URL: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:1.5b}
     networks: [frontend, backend]
     ports:
       - 127.0.0.1:8082:8000
