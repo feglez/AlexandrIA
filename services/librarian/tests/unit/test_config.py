@@ -19,6 +19,10 @@ def test_reads_environment_variables(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.events_group == "librarian"
     assert settings.nextcloud_service_user == "alexandria"
     assert settings.library_folder == "Library"
+    # The compose service of the language model, and the model it downloads.
+    assert settings.ollama_url == "http://ollama:11434"
+    assert settings.ollama_model == "qwen2.5:1.5b"
+    assert settings.ollama_timeout_seconds == 300
 
 
 def test_database_and_redis_are_required(monkeypatch: pytest.MonkeyPatch) -> None:
