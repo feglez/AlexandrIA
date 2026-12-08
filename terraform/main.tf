@@ -6,9 +6,12 @@ locals {
     prod = {
       apps_namespace = "alexandria"
       data_namespace = "alexandria-data"
-      # Device name of the ingress on the tailnet: the environment's address
-      # is https://<hostname>.<tailnet_domain>.
+      # Device name of the ingress on the tailnet, and name of its
+      # ProxyClass: the environment's address is
+      # https://<hostname>.<tailnet_domain>.
       hostname = "alexandria"
+      # Certificate from Let's Encrypt's production environment.
+      lets_encrypt_staging = false
       # Runs Ollama and downloads its model.
       llm = true
       # Adds the guard below.
@@ -22,6 +25,9 @@ locals {
       apps_namespace = "alexandria-lab"
       data_namespace = "alexandria-lab-data"
       hostname       = "alexandria-lab"
+      # Applied and destroyed often: its certificates come from Let's
+      # Encrypt's staging environment, which browsers don't trust.
+      lets_encrypt_staging = true
       # Without the language model the questions fail, as in CI.
       llm     = false
       protect = false
@@ -61,6 +67,10 @@ module "network" {
   # The NetworkPolicies of each namespace come after its workloads.
   data_workloads = module.persistence.workloads
   apps_workloads = module.compute.workloads
+  # The ingress.
+  hostname             = local.env.hostname
+  lets_encrypt_staging = local.env.lets_encrypt_staging
+  public_services      = module.compute.public_services
 }
 
 # Kubernetes Secrets, built from var.secrets. They and the rest of what

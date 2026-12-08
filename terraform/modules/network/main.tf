@@ -282,6 +282,25 @@ resource "kubernetes_network_policy_v1" "apps" {
       }
     }
 
+    # The ingress proxies, which the operator runs in its own namespace, reach
+    # the web interface and the public APIs, never the internal ports.
+    dynamic "ingress" {
+      for_each = contains(keys(var.public_services), each.key) ? [var.public_services[each.key]] : []
+      content {
+        from {
+          namespace_selector {
+            match_labels = {
+              "kubernetes.io/metadata.name" = local.proxy_namespace
+            }
+          }
+        }
+        ports {
+          port     = ingress.value
+          protocol = "TCP"
+        }
+      }
+    }
+
     dynamic "egress" {
       for_each = [for path in local.apps_paths : path if contains(path.from, each.key)]
       content {
@@ -340,4 +359,122 @@ resource "kubernetes_network_policy_v1" "apps" {
   }
 
   depends_on = [terraform_data.after_apps_workloads]
+}
+
+# --- Ingress -----------------------------------------------------------------
+#
+# The Tailscale operator (terraform/operator) runs a proxy for the Ingress in
+# its own namespace. The proxy joins the tailnet as a device named after the
+# environment's hostname, gets an HTTPS certificate for
+# https://<hostname>.<tailnet>.ts.net, and sends each path to its Service.
+
+locals {
+  proxy_namespace = "tailscale"
+
+  # Path prefix and the Service that serves it (README section 4.1).
+  ingress_paths = {
+    "/"                   = "nextcloud"
+    "/api/v1/submissions" = "watchman"
+    "/api/v1/collections" = "watchman"
+    "/api/v1/policies"    = "watchman"
+    "/api/v1/search"      = "librarian"
+    "/api/v1/questions"   = "librarian"
+    "/api/v1/documents"   = "librarian"
+    "/api/v1/reindex"     = "librarian"
+    "/api/v1/usage"       = "observer"
+    "/api/v1/quotas"      = "observer"
+    "/api/v1/reports"     = "observer"
+  }
+}
+
+# Settings of the environment's proxy: requests and limits, no logs sent to
+# Tailscale and no port asked of the home router (as for the operator), and
+# where its certificate comes from.
+resource "kubernetes_manifest" "proxy_class" {
+  manifest = {
+    apiVersion = "tailscale.com/v1alpha1"
+    kind       = "ProxyClass"
+    metadata = {
+      name = var.hostname
+      labels = {
+        "app.kubernetes.io/part-of" = "alexandria"
+      }
+    }
+    spec = {
+      # Let's Encrypt allows 5 duplicate certificates a week, which a lab
+      # applied and destroyed often would reach.
+      useLetsEncryptStagingEnvironment = var.lets_encrypt_staging
+      statefulSet = {
+        pod = {
+          tailscaleContainer = {
+            env = [
+              { name = "TS_NO_LOGS_NO_SUPPORT", value = "true" },
+              { name = "TS_DISABLE_PORTMAPPER", value = "true" },
+            ]
+            resources = {
+              requests = {
+                cpu    = "20m"
+                memory = "48Mi"
+              }
+              limits = {
+                cpu    = "500m"
+                memory = "256Mi"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+resource "kubernetes_ingress_v1" "this" {
+  metadata {
+    name      = "alexandria"
+    namespace = kubernetes_namespace_v1.this["apps"].metadata[0].name
+    labels = {
+      "app.kubernetes.io/part-of" = "alexandria"
+      "tailscale.com/proxy-class" = kubernetes_manifest.proxy_class.manifest.metadata.name
+    }
+  }
+
+  spec {
+    ingress_class_name = "tailscale"
+
+    # HTTPS only, on port 443, for the devices of the tailnet.
+    tls {
+      hosts = [var.hostname]
+    }
+
+    rule {
+      http {
+        dynamic "path" {
+          for_each = local.ingress_paths
+          content {
+            path      = path.key
+            path_type = "Prefix"
+            backend {
+              service {
+                name = path.value
+                port {
+                  number = var.public_services[path.value]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  # Created once its proxy is on the tailnet. Deleting it waits for the
+  # operator to remove the proxy and its device.
+  wait_for_load_balancer = true
+  timeouts {
+    create = "10m"
+    delete = "10m"
+  }
+
+  # After the namespace's NetworkPolicies, which let the proxy in.
+  depends_on = [kubernetes_network_policy_v1.apps]
 }
