@@ -27,7 +27,7 @@ def test_reads_environment_variables(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.parametrize(
     ("variable", "field"),
-    [("EMBEDDING_THREADS", "embedding_threads")],
+    [("EMBEDDING_THREADS", "embedding_threads"), ("OLLAMA_NUM_THREAD", "ollama_num_thread")],
 )
 def test_the_threads_of_the_models_are_optional(
     monkeypatch: pytest.MonkeyPatch, variable: str, field: str

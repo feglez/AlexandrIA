@@ -47,3 +47,6 @@ class Settings(BaseSettings):
     ollama_url: str = "http://ollama:11434"
     ollama_model: str = "qwen2.5:1.5b"
     ollama_timeout_seconds: float = 300.0
+    # Threads Ollama uses to write an answer (its num_thread option). Unset,
+    # Ollama uses one per CPU core.
+    ollama_num_thread: int | None = None
