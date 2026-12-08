@@ -17,8 +17,9 @@ class StubModel:
     size = DIMENSIONS
     last: "StubModel"
 
-    def __init__(self, model_name: str) -> None:
+    def __init__(self, model_name: str, threads: int | None = None) -> None:
         self.model_name = model_name
+        self.threads = threads
         self.calls: list[tuple[str, list[str], str]] = []
         StubModel.last = self
 
@@ -47,9 +48,18 @@ def test_loads_the_model_once_and_computes_a_first_embedding(stub: type[StubMode
     embedder = FastEmbedEmbedder("some/model")
     try:
         assert stub.last.model_name == "some/model"
+        # fastembed's default: ONNX Runtime uses one thread per CPU core.
+        assert stub.last.threads is None
         assert [kind for kind, _, _ in stub.last.calls] == ["query"]
     finally:
         embedder.close()
+
+
+def test_the_model_gets_the_number_of_threads(stub: type[StubModel]) -> None:
+    embedder = FastEmbedEmbedder("some/model", threads=1)
+    embedder.close()
+
+    assert stub.last.threads == 1
 
 
 async def test_embeds_in_a_thread_of_its_own(stub: type[StubModel]) -> None:

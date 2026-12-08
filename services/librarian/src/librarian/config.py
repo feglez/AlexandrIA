@@ -22,6 +22,9 @@ class Settings(BaseSettings):
 
     # Embedding model, baked into the image (see the Dockerfile).
     embedding_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    # Threads the embedding model uses for each embedding. Unset, one per CPU
+    # core.
+    embedding_threads: int | None = None
 
     # Redis stream of the domain events, and librarian's consumer group.
     events_stream: str = "alexandria.events"

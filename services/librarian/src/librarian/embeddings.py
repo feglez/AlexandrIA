@@ -3,7 +3,8 @@
 The model is loaded once, when the service starts (see librarian.__main__).
 Computing an embedding is CPU-bound, so it runs in a thread of its own and
 the event loop stays free for other requests. That thread computes one
-embedding at a time: ONNX Runtime already uses every core for each one.
+embedding at a time: ONNX Runtime already uses every core for each one,
+unless the embedder is given a number of threads.
 """
 
 import asyncio
@@ -35,11 +36,12 @@ class FastEmbedEmbedder(Embedder):
     """An ONNX model run by fastembed, from FASTEMBED_CACHE_PATH.
 
     The image has the model in that folder. Elsewhere fastembed downloads it
-    the first time.
+    the first time. `threads` is how many threads ONNX Runtime uses for each
+    embedding; None leaves it one per CPU core.
     """
 
-    def __init__(self, model_name: str) -> None:
-        self._model = TextEmbedding(model_name)
+    def __init__(self, model_name: str, threads: int | None = None) -> None:
+        self._model = TextEmbedding(model_name, threads=threads)
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="embedder")
         # The first embedding is slower: compute it now, not in the first search.
         size = len(self._query("warm-up"))
