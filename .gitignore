@@ -24,6 +24,15 @@ htmlcov/
 # Local compose overrides
 compose.override.yaml
 
+# Terraform (the lock file is committed)
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+crash.log
+crash.*.log
+
 # Editors and OS
 .vscode/
 .idea/

@@ -17,6 +17,7 @@
 7. [Local environment](#7-local-environment)
 8. [Container images](#8-container-images)
 9. [Continuous integration](#9-continuous-integration)
+10. [Infrastructure as code](#10-infrastructure-as-code)
 
 ---
 
@@ -348,6 +349,8 @@ The platform runs on a **Raspberry Pi 4 Model B (8 GB)** with a **USB SSD** for 
 | Compute | Deployments (Nextcloud, watchman, librarian, observer, LLM runtime); the stateless services scale with a HorizontalPodAutoscaler |
 | Storage | PersistentVolumeClaims backed by the USB SSD |
 | Data residency | All data stays on hardware located in Spain (EU) and controlled by the household |
+
+Section 10 describes the cluster and how Terraform provisions the platform on it.
 
 ---
 
@@ -876,7 +879,7 @@ A new push to a pull request cancels the run that was in progress for it. Runs o
 
 | Job | What it does |
 |---|---|
-| `lint` | `ruff check` and `ruff format --check` on `services/`, hadolint on the three Dockerfiles, and `docker compose config` with a copy of `.env.example` |
+| `lint` | `ruff check` and `ruff format --check` on `services/`, hadolint on the three Dockerfiles, `docker compose config` with a copy of `.env.example`, and `terraform fmt -check` and `terraform validate` on `terraform/` (without the state backend, once for each environment of 10.6) |
 | `test` | One job per service. It installs the locked dependencies with `uv sync --locked` and runs the unit and integration tests with pytest. PostgreSQL with pgvector and Redis run as service containers, from the same images as in `compose.yaml`. Nextcloud and Ollama are mocked. librarian's relevance tests search a small library in Spanish and English with the real embedding model, which is downloaded once and then restored from the Actions cache |
 | `build` | One job per service and architecture. It builds the image for `linux/amd64` on an x64 runner and for `linux/arm64` on an Arm runner, with a layer cache per service and architecture. On `main` and on tags it also pushes the image to GHCR by digest, without a tag |
 | `smoke` | Starts the local environment of section 7 from a clean checkout: `cp .env.example .env` and `docker compose up -d --build --wait`, without the `llm` profile. It fails if an image does not build, a container does not become healthy or the `bootstrap` job fails. Then it requests Nextcloud's `status.php` and each service's `/healthz` through the published ports, and runs [`tests/smoke/smoke.sh`](tests/smoke/smoke.sh): a curator sets the members' quotas, files are submitted through watchman, a curator approves one (it must appear in the library) and rejects another, the member follows both and gets a Nextcloud notification for each, withdraws a third one, a curator reads the moderation policy and saves it as a new version, a trusted member's file is published without a curator, and while observer is stopped the next one waits for a curator, the member searches the library (the answer's fields, a collection filter and invalid queries), librarian indexes the published file within 60 seconds of the approval and another member finds it by its meaning, the member asks a question about it, which fails because there is no language model in CI, and nobody else can read it, a question about a collection without documents is answered that the information was not found, a file in quarantine is not found, a published PDF that cannot be read is listed as `failed` for the curators, observer adds the published file, the accepted submissions, the searches and the answered questions to the member's usage, only a curator sees everyone's usage, a file over the submitter's quota is rejected, observer's internal port is not published, a curator gets last month's cost-split report, and the published file is moved to another collection in Nextcloud (the index follows it), re-indexed by a curator and deleted in Nextcloud (it leaves the index and the member's contribution). Each result is checked in Nextcloud, PostgreSQL and Redis |
@@ -885,7 +888,7 @@ A new push to a pull request cancels the run that was in progress for it. Runs o
 
 The jobs run on `ubuntu-26.04` runners, which have the same major versions of Docker Engine and Docker Compose as the machine where the local environment was tested (section 7). The arm64 images are built on `ubuntu-26.04-arm`, a native Arm runner, so the Raspberry Pi's architecture is built without emulation.
 
-The tools have the same pinned versions as in [CONTRIBUTING.md](CONTRIBUTING.md#local-development) (uv 0.13.9, ruff 0.17.6, hadolint 2.15.1), and every action is pinned to the commit of a release. The workflow token is read-only, and only `build` and `publish` may write packages.
+The tools have the same pinned versions as in [CONTRIBUTING.md](CONTRIBUTING.md#local-development) (uv 0.13.9, ruff 0.17.6, hadolint 2.15.1, Terraform 1.17.3), and every action is pinned to the commit of a release. The workflow token is read-only, and only `build` and `publish` may write packages.
 
 ### 9.3 Published images
 
@@ -909,3 +912,236 @@ To run the local environment with published images instead of building them, set
 - [PR #24](https://github.com/feglez/AlexandrIA/pull/24): a failing check (`lint`, and so `ci-ok`) blocks the merge into `main`.
 - [Run 45496534409](https://github.com/feglez/AlexandrIA/actions/runs/45496534409) on `main`: every job green, including the smoke test and the three `publish` jobs. [All the runs on `main`](https://github.com/feglez/AlexandrIA/actions/workflows/ci.yml?query=branch%3Amain).
 - The published images: the package pages linked in 9.3.
+
+---
+
+## 10. Infrastructure as code
+
+The platform on the Raspberry Pi is declared with [Terraform](https://developer.hashicorp.com/terraform) in [`terraform/`](terraform). This section describes the cluster it runs on, how the layers of a public cloud map to it, the layout of the code, where Terraform keeps its state, how the secrets are handled, the two environments and the network policies. The Terraform code declares the namespaces and the data tier (PostgreSQL and Redis).
+
+### 10.1 The private cloud
+
+The cloud is **K3s v1.37.3+k3s1** (Kubernetes 1.37.3) on one node: the Raspberry Pi 4 of section 4.5 (arm64, 4 cores, 8 GB of RAM) with Raspberry Pi OS 64-bit (Debian 13). K3s is installed and run from the Pi's own scripts, outside this repository, because installing it needs root on the Pi. Here the cluster is a prerequisite: Terraform only creates objects inside it.
+
+| Setting | Value |
+|---|---|
+| Ingress | Traefik and ServiceLB are disabled: the platform's ingress is the Tailscale Kubernetes operator (section 4.5), and nothing takes the node's ports 80 and 443 |
+| Pod network | Flannel with the `host-gw` backend (one node, no VXLAN). kube-router's network policy controller enforces the NetworkPolicies |
+| Metrics | metrics-server, so `kubectl top` works |
+| Storage | `local-path`, the default StorageClass, on the USB SSD. A volume is created when the first pod that uses it starts, and deleted with its claim |
+| Gateway API | Not installed, so the platform uses an `Ingress` |
+| Capacity | Pods may reserve up to 3 CPUs and about 4.6 GiB of memory, and all of them together live inside a memory limit, so the Pi's own services always keep what they need |
+| Access | Over Tailscale, with a kubeconfig context named `alexandria`. The kubeconfig holds the cluster's admin key and is never committed |
+
+### 10.2 From a public cloud to K3s
+
+The layers of a public cloud have an equivalent on a single K3s node:
+
+| Public cloud | On K3s |
+|---|---|
+| VPC | The environment's namespaces |
+| Public and private subnets | `alexandria` (Nextcloud and the services, which the ingress reaches) and `alexandria-data` (PostgreSQL and Redis, which only the applications reach) |
+| Route tables and gateway | ClusterIP Services and the ingress paths |
+| Security groups, least privilege | NetworkPolicies: everything denied by default, and one policy per workload with exactly the connections it needs (10.7) |
+| Compute (IaaS or PaaS running containers) | Deployments and Jobs |
+| Persistence (block storage, database) | `local-path` volumes on the USB SSD, PostgreSQL with pgvector, Redis |
+
+### 10.3 Layout
+
+```
+terraform/
+├── providers.tf              versions of Terraform and the provider, the state backend, the kubernetes provider
+├── main.tf                   the environments, the guard against destroying prod, the modules
+├── variables.tf              the root's variables
+├── outputs.tf                the root's outputs
+├── terraform.tfvars.example  placeholders for terraform.tfvars, which is never committed
+├── .terraform.lock.hcl       provider versions and checksums
+├── check-paths.sh            checks the network policies from inside the cluster (10.7)
+└── modules/
+    ├── network/              namespaces, LimitRanges, ResourceQuotas and NetworkPolicies
+    └── persistence/          PostgreSQL and Redis: their Secrets, volumes, Deployments and Services
+```
+
+Each module has its own `main.tf`, `variables.tf` and `outputs.tf`, and configures no provider. The root passes them the environment's settings and each other's outputs. It reads the PostgreSQL init script of the local environment, [`compose/postgres/initdb/01-databases.sh`](compose/postgres/initdb/01-databases.sh), with `file()`, and the persistence module mounts it from a ConfigMap, so the cluster and compose create the databases with the same script.
+
+PostgreSQL and Redis are Deployments with the `Recreate` strategy, so two pods never share a volume, and their volumes are PersistentVolumeClaims declared in Terraform. Every Deployment states `replicas = 1`, so a manual change of the replica count shows up in `terraform plan`. The images are the ones pinned in `compose.yaml`, no pod mounts a service account token, and every container has requests below its limits.
+
+### 10.4 Remote state and locking
+
+Terraform keeps its state in the cluster, with the [`kubernetes` backend](https://developer.hashicorp.com/terraform/language/backend/kubernetes):
+
+```hcl
+backend "kubernetes" {
+  secret_suffix  = "alexandria"
+  namespace      = "terraform-state"
+  config_path    = "~/.kube/config"
+  config_context = "alexandria"
+}
+```
+
+The `terraform-state` namespace is created by hand before the first `terraform init` (`kubectl --context alexandria create namespace terraform-state`) and Terraform never manages it, so no `destroy` can delete its own state. Each workspace (10.6) has its own state, a gzipped Secret `tfstate-<workspace>-alexandria`, and its own lock, a Lease `lock-tfstate-<workspace>-alexandria`. Every command that can change the state takes the lock first and releases it when it finishes.
+
+**The lock at work.** A first `terraform apply` on the lab stops at its confirmation prompt, holding the lock. A second `terraform apply` started meanwhile is refused:
+
+```console
+$ terraform apply
+...
+Plan: 19 to add, 0 to change, 0 to destroy.
+
+Do you want to perform these actions in workspace "lab"?
+  Terraform will perform the actions described above.
+  Only 'yes' will be accepted to approve.
+
+  Enter a value:
+```
+
+```console
+$ terraform apply
+Error: Error acquiring the state lock
+
+Error message: the state is already locked by another terraform client
+Lock Info:
+  ID:        30396d16-6be9-83f2-87bf-536d5dd93e7b
+  Path:
+  Operation: OperationTypeApply
+  Who:       feglez@<host>
+  Version:   1.17.3
+  Created:   2026-12-08 15:50:26.187175811 +0000 UTC
+  Info:
+
+Terraform acquires a state lock to protect the state from being written
+by multiple users at the same time. Please resolve the issue above and try
+again. For most commands, you can disable locking with the "-lock=false"
+flag, but this is not recommended.
+$ echo $?
+1
+```
+
+The Lease's holder is the ID in the error, and it is empty again once the first `apply` finishes:
+
+```console
+$ kubectl --context alexandria -n terraform-state get leases lock-tfstate-lab-alexandria
+NAME                          HOLDER                                 AGE
+lock-tfstate-lab-alexandria   30396d16-6be9-83f2-87bf-536d5dd93e7b   26m
+```
+
+A lock left behind by a run that crashed never expires. `terraform force-unlock <lock ID>` releases it, once no other run is using the state.
+
+**What the state holds.** Every value Terraform writes into the cluster, the Secrets included, is in the state in plain text (inside the gzipped Secret). Whoever has the kubeconfig can read it, as they can read the Secrets themselves. The state is not backed up: if the cluster is lost, the platform is applied again into a new one.
+
+### 10.5 Secrets
+
+The passwords and tokens are two sensitive variables, which Terraform hides in its plans and outputs:
+
+- `secrets`: the 14 values of `.env.example` (the PostgreSQL passwords, Redis's, the Nextcloud accounts', the internal token and the webhook secret).
+- `tailnet_domain`: the tailnet's MagicDNS suffix, part of the platform's address `https://<name>.<tailnet>.ts.net`.
+
+Their values are in `terraform/terraform.tfvars`, which Terraform loads by itself and both workspaces share. Git ignores it (`*.tfvars` in `.gitignore`), and [`terraform.tfvars.example`](terraform/terraform.tfvars.example) is committed with placeholders. To create it with a random value for each placeholder, without printing them:
+
+```bash
+cd terraform
+install -m 600 terraform.tfvars.example terraform.tfvars
+while grep -q 'change-me-' terraform.tfvars; do
+  sed -i "0,/change-me-[A-Za-z0-9_-]*/s//$(openssl rand -hex 16)/" terraform.tfvars
+done
+```
+
+Then `tailnet_domain` is set by hand, with the tailnet name from the DNS page of Tailscale's admin console.
+
+Both variables are validated. Every value in `secrets` needs at least 10 letters, digits, `-` or `_` (some end up inside URLs, and Nextcloud asks for 10 characters), and none may be a placeholder. `tailnet_domain` must be a lowercase `<name>.ts.net`. So a forgotten placeholder stops `terraform plan` before anything reaches the cluster:
+
+```console
+$ terraform plan
+Error: Invalid value for variable
+...
+Every value in secrets needs at least 10 letters, digits, "-" or "_", and
+none may be a placeholder. Fill terraform.tfvars as README section 10.5 says.
+```
+
+The root module turns the values into Kubernetes Secrets (`postgres` and `redis` in the data namespace), and the pods read them only through Secret references, never as plain values in their spec. The kubeconfig stays in `~/.kube/config`, outside the repository. Neither scan finds anything committed:
+
+```bash
+git ls-files | grep -E '\.tfvars$|\.tfvars\.json$|\.tfstate'
+git grep -nE 'client-(key|certificate)-data|BEGIN [A-Z ]*PRIVATE KEY|tskey-[a-z]'
+```
+
+### 10.6 Environments
+
+The same code is applied to two environments, one Terraform workspace each, with separate states:
+
+| | `prod` | `lab` |
+|---|---|---|
+| Use | The platform the members use | A copy of the platform to try a change: it exists only while it is used, and is destroyed afterwards |
+| Apps namespace | `alexandria` | `alexandria-lab` |
+| Data namespace | `alexandria-data` | `alexandria-lab-data` |
+| Guard against `destroy` | yes | no |
+
+`main.tf` holds a map with what differs between them and picks the entry of the current workspace (`terraform.workspace`). Any other workspace, Terraform's `default` included, fails with "Invalid index", so nothing is ever applied outside these two pairs of namespaces.
+
+Each namespace has a LimitRange, which gives small requests and limits to any container without its own and caps the largest one, and a ResourceQuota. The requests allowed by all the quotas together fit in what the node can schedule, and the lab's quotas are smaller than prod's.
+
+Every change is applied to the lab first, from its pull request's branch, and checked there (`check-paths.sh` and the change's own checks) before the lab is destroyed. Prod is applied only from `main`, after the merge:
+
+```bash
+terraform -chdir=terraform init
+terraform -chdir=terraform workspace new prod   # once
+terraform -chdir=terraform workspace new lab    # once
+
+terraform -chdir=terraform workspace select lab
+terraform -chdir=terraform apply
+terraform/check-paths.sh alexandria-lab alexandria-lab-data
+terraform -chdir=terraform destroy
+```
+
+**The guard.** `main.tf` declares an empty resource that exists only in prod and cannot be destroyed:
+
+```hcl
+resource "terraform_data" "keep_prod" {
+  count = local.env.protect ? 1 : 0
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+```
+
+So `terraform destroy` (or `terraform plan -destroy`) in prod stops with "Instance cannot be destroyed" before deleting anything. In the lab it does not exist, and the lab's `destroy` can only remove what the lab's state lists: the lab's own namespaces and everything in them. The `terraform-state` namespace is made by hand and prod's objects are in another state, so neither can be reached from the lab.
+
+### 10.7 Network policies
+
+Every namespace starts with a `default-deny` policy: no pod receives or sends anything unless another policy allows it. Policies select pods by their `app.kubernetes.io/name` label and namespaces by `kubernetes.io/metadata.name`.
+
+| Policy (pods) | Ingress allowed | Egress allowed |
+|---|---|---|
+| `default-deny` (every pod of `alexandria-data`) | none | none |
+| `postgres` | port 5432 from the pods `nextcloud`, `nextcloud-cron`, `nextcloud-webhooks`, `watchman`, `librarian` and `observer` of the apps namespace | none |
+| `redis` | port 6379 from the same six | none |
+
+The data tier needs no DNS and no egress at all.
+
+**Order.** On K3s, NetworkPolicies created in a new namespace before any pod exists can leave the pods created afterwards without their rules, and then the traffic the policies allow is refused ([K3s issue 15039](https://github.com/k3s-io/k3s/issues/15039)). That is the order Terraform would follow on its own, so the policies of each namespace depend on its workloads: Terraform creates PostgreSQL and Redis, waits until they are ready, and only then creates the data namespace's policies.
+
+**Checking the paths.** [`terraform/check-paths.sh`](terraform/check-paths.sh), run after every fresh apply, proves the paths from inside the cluster. For each source, it starts a short-lived busybox pod in the apps namespace with the source's `app.kubernetes.io/name` label, so the policies treat it as that workload. The pod also has `app.kubernetes.io/part-of=path-check`, and since the Services select both `name` and `part-of=alexandria`, it never receives a Service's traffic. The pod tries each destination with `nc -z`, and the script exits with an error if any result differs from what is expected. On the lab:
+
+```console
+$ terraform/check-paths.sh alexandria-lab alexandria-lab-data
+Allowed: the apps that use the data tier reach PostgreSQL and Redis
+ok    nextcloud           -> postgres.alexandria-lab-data:5432    open
+ok    nextcloud           -> redis.alexandria-lab-data:6379       open
+ok    nextcloud-cron      -> postgres.alexandria-lab-data:5432    open
+ok    nextcloud-cron      -> redis.alexandria-lab-data:6379       open
+ok    nextcloud-webhooks  -> postgres.alexandria-lab-data:5432    open
+ok    nextcloud-webhooks  -> redis.alexandria-lab-data:6379       open
+ok    watchman            -> postgres.alexandria-lab-data:5432    open
+ok    watchman            -> redis.alexandria-lab-data:6379       open
+ok    librarian           -> postgres.alexandria-lab-data:5432    open
+ok    librarian           -> redis.alexandria-lab-data:6379       open
+ok    observer            -> postgres.alexandria-lab-data:5432    open
+ok    observer            -> redis.alexandria-lab-data:6379       open
+Denied: everything else
+ok    bootstrap           -> postgres.alexandria-lab-data:5432    closed
+ok    bootstrap           -> redis.alexandria-lab-data:6379       closed
+ok    path-check          -> postgres.alexandria-lab-data:5432    closed
+ok    path-check          -> redis.alexandria-lab-data:6379       closed
+Every path is as expected
+```

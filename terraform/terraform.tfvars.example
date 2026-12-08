@@ -1,0 +1,26 @@
+# Values of the sensitive variables, shared by the prod and lab workspaces.
+# Copy this file to terraform.tfvars (ignored by Git, mode 600) and replace
+# every placeholder with a random value: README section 10.5 has a command
+# that does it without printing them. Then set tailnet_domain by hand.
+# Terraform refuses the placeholders.
+
+# MagicDNS suffix of the tailnet, in lowercase.
+tailnet_domain = "tailXXXXXX.ts.net"
+
+# Same values as in .env.example: at least 10 letters, digits, "-" or "_".
+secrets = {
+  postgres_password           = "change-me-postgres"
+  nextcloud_db_password       = "change-me-nextcloud-db"
+  watchman_db_password        = "change-me-watchman-db"
+  librarian_db_password       = "change-me-librarian-db"
+  observer_db_password        = "change-me-observer-db"
+  redis_password              = "change-me-redis"
+  nextcloud_admin_password    = "change-me-admin"
+  alexandria_service_password = "change-me-service"
+  observer_account_password   = "change-me-observer"
+  demo_alice_password         = "change-me-alice"
+  demo_bob_password           = "change-me-bob"
+  demo_carol_password         = "change-me-carol"
+  observer_internal_token     = "change-me-observer-token"
+  webhook_secret              = "change-me-webhook-secret"
+}
