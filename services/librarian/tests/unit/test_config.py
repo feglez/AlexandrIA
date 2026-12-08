@@ -25,6 +25,26 @@ def test_reads_environment_variables(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.ollama_timeout_seconds == 300
 
 
+@pytest.mark.parametrize(
+    ("variable", "field"),
+    [("EMBEDDING_THREADS", "embedding_threads"), ("OLLAMA_NUM_THREAD", "ollama_num_thread")],
+)
+def test_the_threads_of_the_models_are_optional(
+    monkeypatch: pytest.MonkeyPatch, variable: str, field: str
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgresql+asyncpg://u:p@db/librarian")
+    monkeypatch.setenv("REDIS_URL", "redis://redis:6379/1")
+    monkeypatch.setenv("NEXTCLOUD_SERVICE_PASSWORD", "service-password")
+    monkeypatch.delenv(variable, raising=False)
+
+    # Unset, the model uses one thread per CPU core.
+    assert getattr(Settings(), field) is None
+
+    monkeypatch.setenv(variable, "2")
+
+    assert getattr(Settings(), field) == 2
+
+
 def test_database_and_redis_are_required(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.delenv("REDIS_URL", raising=False)

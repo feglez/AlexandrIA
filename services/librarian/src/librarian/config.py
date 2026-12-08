@@ -22,6 +22,9 @@ class Settings(BaseSettings):
 
     # Embedding model, baked into the image (see the Dockerfile).
     embedding_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    # Threads the embedding model uses for each embedding. Unset, one per CPU
+    # core.
+    embedding_threads: int | None = None
 
     # Redis stream of the domain events, and librarian's consumer group.
     events_stream: str = "alexandria.events"
@@ -44,3 +47,6 @@ class Settings(BaseSettings):
     ollama_url: str = "http://ollama:11434"
     ollama_model: str = "qwen2.5:1.5b"
     ollama_timeout_seconds: float = 300.0
+    # Threads Ollama uses to write an answer (its num_thread option). Unset,
+    # Ollama uses one per CPU core.
+    ollama_num_thread: int | None = None

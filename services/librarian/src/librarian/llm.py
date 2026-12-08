@@ -33,19 +33,40 @@ class Reply:
 
 
 class LanguageModel:
-    def __init__(self, client: httpx.AsyncClient, model: str, timeout_seconds: float) -> None:
+    def __init__(
+        self,
+        client: httpx.AsyncClient,
+        model: str,
+        timeout_seconds: float,
+        num_thread: int | None = None,
+    ) -> None:
         self._client = client
         self._model = model
         self._timeout_seconds = timeout_seconds
+        self._num_thread = num_thread
 
     @classmethod
     def from_settings(cls, settings: Settings) -> "LanguageModel":
         timeout = httpx.Timeout(settings.ollama_timeout_seconds, connect=CONNECT_SECONDS)
         client = httpx.AsyncClient(base_url=settings.ollama_url, timeout=timeout)
-        return cls(client, settings.ollama_model, settings.ollama_timeout_seconds)
+        return cls(
+            client,
+            settings.ollama_model,
+            settings.ollama_timeout_seconds,
+            num_thread=settings.ollama_num_thread,
+        )
 
     async def chat(self, system: str, user: str, schema: dict[str, Any]) -> Reply:
         """The model's reply to the two messages, as JSON that follows `schema`."""
+        # Temperature 0: the same passages and question give the same answer.
+        options: dict[str, Any] = {
+            "temperature": 0,
+            "num_ctx": CONTEXT_TOKENS,
+            "num_predict": MAX_ANSWER_TOKENS,
+        }
+        # Without num_thread, Ollama uses one thread per CPU core.
+        if self._num_thread is not None:
+            options["num_thread"] = self._num_thread
         body = {
             "model": self._model,
             "messages": [
@@ -54,12 +75,7 @@ class LanguageModel:
             ],
             "stream": False,
             "format": schema,
-            # Temperature 0: the same passages and question give the same answer.
-            "options": {
-                "temperature": 0,
-                "num_ctx": CONTEXT_TOKENS,
-                "num_predict": MAX_ANSWER_TOKENS,
-            },
+            "options": options,
         }
         try:
             response = await self._client.post("/api/chat", json=body)

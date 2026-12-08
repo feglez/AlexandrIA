@@ -84,7 +84,7 @@ def main() -> None:
     logger.info("Applying database migrations")
     upgrade_database(settings.database_url)
     logger.info("Loading the embedding model %s", settings.embedding_model)
-    embedder = FastEmbedEmbedder(settings.embedding_model)
+    embedder = FastEmbedEmbedder(settings.embedding_model, threads=settings.embedding_threads)
     try:
         asyncio.run(serve(settings, embedder))
     finally:

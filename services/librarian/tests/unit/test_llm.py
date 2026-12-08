@@ -53,7 +53,25 @@ async def test_sends_both_messages_and_the_schema(llm: LanguageModel) -> None:
         ],
         "stream": False,
         "format": SCHEMA,
+        # No num_thread unless OLLAMA_NUM_THREAD is set: Ollama decides.
         "options": {"temperature": 0, "num_ctx": CONTEXT_TOKENS, "num_predict": MAX_ANSWER_TOKENS},
+    }
+
+
+@respx.mock
+async def test_the_number_of_threads_is_sent_when_set(settings: Settings) -> None:
+    route = respx.post(CHAT).mock(return_value=reply("{}"))
+    llm = LanguageModel.from_settings(settings.model_copy(update={"ollama_num_thread": 2}))
+    try:
+        await llm.chat("s", "u", SCHEMA)
+    finally:
+        await llm.aclose()
+
+    assert json.loads(route.calls.last.request.content)["options"] == {
+        "temperature": 0,
+        "num_ctx": CONTEXT_TOKENS,
+        "num_predict": MAX_ANSWER_TOKENS,
+        "num_thread": 2,
     }
 
 
