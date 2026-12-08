@@ -72,6 +72,25 @@ resource "kubernetes_deployment_v1" "nextcloud" {
             value = "localhost nextcloud ${var.public_host}"
           }
 
+          # Behind the ingress proxy, read on every request: the proxies (pod
+          # addresses) may pass on the client's address, and the links that
+          # Nextcloud writes use HTTPS and the public address.
+          dynamic "env" {
+            for_each = {
+              TRUSTED_PROXIES   = "10.42.0.0/16"
+              OVERWRITEPROTOCOL = "https"
+            }
+            content {
+              name  = env.key
+              value = env.value
+            }
+          }
+
+          env {
+            name  = "OVERWRITECLIURL"
+            value = local.public_base_url
+          }
+
           # The database, admin and Redis passwords, and those of the accounts
           # that the post-installation hook creates.
           env_from {
