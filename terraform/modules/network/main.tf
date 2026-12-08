@@ -81,3 +81,82 @@ resource "kubernetes_resource_quota_v1" "this" {
     }
   }
 }
+
+# --- NetworkPolicies ---------------------------------------------------------
+#
+# Created after the workloads of their namespace: on K3s, policies created in
+# a new namespace before any pod exists can leave the pods created later
+# without their rules, which then refuse the traffic they allow (K3s issue
+# 15039). check-paths.sh proves the paths after each fresh apply.
+
+resource "terraform_data" "after_data_workloads" {
+  input = var.data_workloads
+}
+
+locals {
+  # Ports of the data tier, and the apps pods that may use them.
+  data_ports = {
+    postgres = 5432
+    redis    = 6379
+  }
+  data_clients = ["nextcloud", "nextcloud-cron", "nextcloud-webhooks", "watchman", "librarian", "observer"]
+}
+
+# Nothing goes in or out of the data namespace unless a policy allows it. Its
+# pods need no DNS and no egress at all.
+resource "kubernetes_network_policy_v1" "data_default_deny" {
+  metadata {
+    name      = "default-deny"
+    namespace = kubernetes_namespace_v1.this["data"].metadata[0].name
+  }
+
+  spec {
+    pod_selector {}
+    policy_types = ["Ingress", "Egress"]
+  }
+
+  depends_on = [terraform_data.after_data_workloads]
+}
+
+# PostgreSQL and Redis accept connections only from the apps pods that use
+# them.
+resource "kubernetes_network_policy_v1" "data" {
+  for_each = local.data_ports
+
+  metadata {
+    name      = each.key
+    namespace = kubernetes_namespace_v1.this["data"].metadata[0].name
+  }
+
+  spec {
+    pod_selector {
+      match_labels = {
+        "app.kubernetes.io/name" = each.key
+      }
+    }
+    policy_types = ["Ingress"]
+
+    ingress {
+      from {
+        namespace_selector {
+          match_labels = {
+            "kubernetes.io/metadata.name" = kubernetes_namespace_v1.this["apps"].metadata[0].name
+          }
+        }
+        pod_selector {
+          match_expressions {
+            key      = "app.kubernetes.io/name"
+            operator = "In"
+            values   = local.data_clients
+          }
+        }
+      }
+      ports {
+        port     = each.value
+        protocol = "TCP"
+      }
+    }
+  }
+
+  depends_on = [terraform_data.after_data_workloads]
+}

@@ -17,3 +17,8 @@ variable "quotas" {
     limits_memory   = string
   }))
 }
+
+variable "data_workloads" {
+  description = "Ids of the data namespace's workloads, created before its NetworkPolicies."
+  type        = list(string)
+}
