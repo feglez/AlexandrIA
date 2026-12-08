@@ -89,6 +89,13 @@ jobs:
             TF_WORKSPACE=$workspace terraform -chdir=terraform validate
           done
 
+      # The operator's own root, also without the backend. It has no
+      # workspaces.
+      - name: Validate the operator's Terraform code (terraform validate)
+        run: |
+          terraform -chdir=terraform/operator init -backend=false -input=false
+          terraform -chdir=terraform/operator validate
+
   test:
     name: test (${{ matrix.service }})
     runs-on: ubuntu-26.04
