@@ -89,9 +89,11 @@ terraform fmt -check -recursive terraform
 terraform -chdir=terraform init -backend=false
 TF_WORKSPACE=prod terraform -chdir=terraform validate
 TF_WORKSPACE=lab terraform -chdir=terraform validate
+terraform -chdir=terraform/operator init -backend=false
+terraform -chdir=terraform/operator validate
 ```
 
-`init -backend=false` and `validate` need no access to the cluster. Each environment is validated on its own because the code refuses Terraform's `default` workspace.
+`init -backend=false` and `validate` need no access to the cluster. Each environment is validated on its own because the code refuses Terraform's `default` workspace. The Tailscale operator has its own root, `terraform/operator`, without workspaces.
 
 **Infrastructure.** `plan` and `apply` need the cluster: the kubeconfig and `terraform/terraform.tfvars`, which are never committed. [README section 10](README.md#10-infrastructure-as-code) describes the cluster, the environments and how a change is tried on the `lab` environment before `prod`.
 

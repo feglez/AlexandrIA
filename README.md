@@ -879,7 +879,7 @@ A new push to a pull request cancels the run that was in progress for it. Runs o
 
 | Job | What it does |
 |---|---|
-| `lint` | `ruff check` and `ruff format --check` on `services/`, hadolint on the three Dockerfiles, `docker compose config` with a copy of `.env.example`, and `terraform fmt -check` and `terraform validate` on `terraform/` (without the state backend, once for each environment of 10.6) |
+| `lint` | `ruff check` and `ruff format --check` on `services/`, hadolint on the three Dockerfiles, `docker compose config` with a copy of `.env.example`, and `terraform fmt -check` and `terraform validate` on `terraform/` (without the state backend, once for each environment of 10.6) and on the operator's root `terraform/operator` |
 | `test` | One job per service. It installs the locked dependencies with `uv sync --locked` and runs the unit and integration tests with pytest. PostgreSQL with pgvector and Redis run as service containers, from the same images as in `compose.yaml`. Nextcloud and Ollama are mocked. librarian's relevance tests search a small library in Spanish and English with the real embedding model, which is downloaded once and then restored from the Actions cache |
 | `build` | One job per service and architecture. It builds the image for `linux/amd64` on an x64 runner and for `linux/arm64` on an Arm runner, with a layer cache per service and architecture. On `main` and on tags it also pushes the image to GHCR by digest, without a tag |
 | `smoke` | Starts the local environment of section 7 from a clean checkout: `cp .env.example .env` and `docker compose up -d --build --wait`, without the `llm` profile. It fails if an image does not build, a container does not become healthy or the `bootstrap` job fails. Then it requests Nextcloud's `status.php` and each service's `/healthz` through the published ports, and runs [`tests/smoke/smoke.sh`](tests/smoke/smoke.sh): a curator sets the members' quotas, files are submitted through watchman, a curator approves one (it must appear in the library) and rejects another, the member follows both and gets a Nextcloud notification for each, withdraws a third one, a curator reads the moderation policy and saves it as a new version, a trusted member's file is published without a curator, and while observer is stopped the next one waits for a curator, the member searches the library (the answer's fields, a collection filter and invalid queries), librarian indexes the published file within 60 seconds of the approval and another member finds it by its meaning, the member asks a question about it, which fails because there is no language model in CI, and nobody else can read it, a question about a collection without documents is answered that the information was not found, a file in quarantine is not found, a published PDF that cannot be read is listed as `failed` for the curators, observer adds the published file, the accepted submissions, the searches and the answered questions to the member's usage, only a curator sees everyone's usage, a file over the submitter's quota is rejected, observer's internal port is not published, a curator gets last month's cost-split report, and the published file is moved to another collection in Nextcloud (the index follows it), re-indexed by a curator and deleted in Nextcloud (it leaves the index and the member's contribution). Each result is checked in Nextcloud, PostgreSQL and Redis |
@@ -917,7 +917,7 @@ To run the local environment with published images instead of building them, set
 
 ## 10. Infrastructure as code
 
-The platform on the Raspberry Pi is declared with [Terraform](https://developer.hashicorp.com/terraform) in [`terraform/`](terraform). This section describes the cluster it runs on, how the layers of a public cloud map to it, the layout of the code, where Terraform keeps its state, how the secrets are handled, the two environments, the network policies, the workloads and their resources. The Terraform code declares the namespaces, the data tier (PostgreSQL and Redis), Nextcloud, the three services and the language model.
+The platform on the Raspberry Pi is declared with [Terraform](https://developer.hashicorp.com/terraform) in [`terraform/`](terraform). This section describes the cluster it runs on, how the layers of a public cloud map to it, the layout of the code, where Terraform keeps its state, how the secrets are handled, the two environments, the network policies, the workloads and their resources, the ingress, the variables and outputs, and how to apply everything from scratch. The Terraform code declares the namespaces, the data tier (PostgreSQL and Redis), Nextcloud, the three services, the language model, the Tailscale Kubernetes operator and the ingress that serves the platform over the tailnet.
 
 ### 10.1 The private cloud
 
@@ -925,7 +925,7 @@ The cloud is **K3s v1.37.3+k3s1** (Kubernetes 1.37.3) on one node: the Raspberry
 
 | Setting | Value |
 |---|---|
-| Ingress | Traefik and ServiceLB are disabled: the platform's ingress is the Tailscale Kubernetes operator (section 4.5), and nothing takes the node's ports 80 and 443 |
+| Ingress | Traefik and ServiceLB are disabled: the platform's ingress is the Tailscale Kubernetes operator (10.10), and nothing takes the node's ports 80 and 443 |
 | Pod network | Flannel with the `host-gw` backend (one node, no VXLAN). kube-router's network policy controller enforces the NetworkPolicies |
 | Metrics | metrics-server, so `kubectl top` works |
 | Storage | `local-path`, the default StorageClass, on the USB SSD. A volume is created when the first pod that uses it starts, and deleted with its claim |
@@ -957,16 +957,24 @@ terraform/
 ├── terraform.tfvars.example  placeholders for terraform.tfvars, which is never committed
 ├── .terraform.lock.hcl       provider versions and checksums
 ├── check-paths.sh            checks the network policies from inside the cluster (10.7)
-└── modules/
-    ├── network/              namespaces, LimitRanges, ResourceQuotas and NetworkPolicies
-    ├── persistence/          every volume, and PostgreSQL and Redis with their Secrets and Services
-    └── compute/              the applications, with their Secrets and Services:
-        ├── nextcloud.tf      Nextcloud, its cron and its webhook worker
-        ├── services.tf       the bootstrap Job, watchman, librarian and observer
-        └── ollama.tf         Ollama and the Job that downloads its model
+├── modules/
+│   ├── network/              namespaces, LimitRanges, ResourceQuotas, NetworkPolicies, the ProxyClass and the Ingress
+│   ├── persistence/          every volume, and PostgreSQL and Redis with their Secrets and Services
+│   └── compute/              the applications, with their Secrets and Services:
+│       ├── nextcloud.tf      Nextcloud, its cron and its webhook worker
+│       ├── services.tf       the bootstrap Job, watchman, librarian and observer
+│       └── ollama.tf         Ollama and the Job that downloads its model
+└── operator/                 a root of its own for the Tailscale operator (10.10)
+    ├── providers.tf          versions of Terraform and the providers, its own state, the helm and kubernetes providers
+    ├── main.tf               the operator's Helm release, and the LimitRange and ResourceQuota of its namespace
+    ├── variables.tf
+    ├── outputs.tf
+    └── .terraform.lock.hcl
 ```
 
 Each module has its own `main.tf`, `variables.tf` and `outputs.tf`, and configures no provider; the compute module keeps its workloads in three more files. The root passes the modules the environment's settings and each other's outputs. It also reads two scripts of the local environment with `file()`, the PostgreSQL init script [`compose/postgres/initdb/01-databases.sh`](compose/postgres/initdb/01-databases.sh) and Nextcloud's post-installation hook [`compose/nextcloud/hooks/post-installation/10-alexandria.sh`](compose/nextcloud/hooks/post-installation/10-alexandria.sh), and the modules mount them from ConfigMaps, so the cluster and compose set up the databases and Nextcloud with the same scripts.
+
+The operator has a root of its own, `terraform/operator`, with its own state. Its Helm chart installs the definition (CRD) of the ProxyClass that the network module declares, and Terraform can only plan a ProxyClass once that definition is in the cluster. In the same root, every apply from scratch would need two runs. So the operator is applied once, before the environments, and both environments use it.
 
 ### 10.4 Remote state and locking
 
@@ -1108,11 +1116,11 @@ resource "terraform_data" "keep_prod" {
 }
 ```
 
-So `terraform destroy` (or `terraform plan -destroy`) in prod stops with "Instance cannot be destroyed" before deleting anything. In the lab it does not exist, and the lab's `destroy` can only remove what the lab's state lists: the lab's own namespaces and everything in them. The `terraform-state` namespace is made by hand and prod's objects are in another state, so neither can be reached from the lab.
+So `terraform destroy` (or `terraform plan -destroy`) in prod stops with "Instance cannot be destroyed" before deleting anything. In the lab it does not exist, and the lab's `destroy` can only remove what the lab's state lists: the lab's own namespaces and everything in them, and the lab's ProxyClass, whose proxy the operator then removes with the lab's Ingress (10.10). The `terraform-state` and `tailscale` namespaces and the operator's Secret are made by hand, the operator is in the state of its own root, and prod's objects are in prod's state, so none of them can be reached from the lab.
 
 ### 10.7 Network policies
 
-Every namespace starts with a `default-deny` policy: no pod receives or sends anything unless another policy allows it. Policies select pods by their `app.kubernetes.io/name` label and namespaces by `kubernetes.io/metadata.name`.
+Both namespaces of each environment start with a `default-deny` policy: no pod receives or sends anything unless another policy allows it. Policies select pods by their `app.kubernetes.io/name` label and namespaces by `kubernetes.io/metadata.name`.
 
 | Policy (pods) | Ingress allowed | Egress allowed |
 |---|---|---|
@@ -1120,20 +1128,20 @@ Every namespace starts with a `default-deny` policy: no pod receives or sends an
 | `allow-dns` (every pod of the apps namespace) | — | DNS (UDP and TCP 53) to CoreDNS in `kube-system` |
 | `postgres` | port 5432 from the pods `nextcloud`, `nextcloud-cron`, `nextcloud-webhooks`, `watchman`, `librarian` and `observer` of the apps namespace | none |
 | `redis` | port 6379 from the same six | none |
-| `nextcloud` | port 80 from `watchman`, `librarian`, `observer` and `bootstrap` | PostgreSQL, Redis |
+| `nextcloud` | port 80 from `watchman`, `librarian`, `observer` and `bootstrap`, and from the `tailscale` namespace (the operator and its ingress proxies) | PostgreSQL, Redis |
 | `nextcloud-cron`, `nextcloud-webhooks` | none | PostgreSQL, Redis, watchman's port 8001 (the webhook calls) |
 | `bootstrap` | none | Nextcloud's port 80 |
-| `watchman` | port 8001 from `nextcloud-cron` and `nextcloud-webhooks` | Nextcloud's port 80, observer's port 8001 (the quota check), PostgreSQL, Redis |
-| `librarian` | none | Nextcloud's port 80, Ollama's port 11434 (prod), PostgreSQL, Redis |
-| `observer` | port 8001 from `watchman` | Nextcloud's port 80, PostgreSQL, Redis |
+| `watchman` | port 8001 from `nextcloud-cron` and `nextcloud-webhooks`; port 8000 from the `tailscale` namespace | Nextcloud's port 80, observer's port 8001 (the quota check), PostgreSQL, Redis |
+| `librarian` | port 8000 from the `tailscale` namespace | Nextcloud's port 80, Ollama's port 11434 (prod), PostgreSQL, Redis |
+| `observer` | port 8001 from `watchman`; port 8000 from the `tailscale` namespace | Nextcloud's port 80, PostgreSQL, Redis |
 | `ollama` (prod) | port 11434 from `librarian` and `ollama-pull` | HTTPS (port 443) to the Internet, but not to private, shared or link-local addresses |
 | `ollama-pull` (prod) | none | Ollama's port 11434 |
 
-The data tier needs no DNS and no egress at all. The internal port 8001 of watchman and observer only accepts the pods that call it, and only Ollama reaches the Internet, to download its model: Nextcloud's app store and update checks fail. No pod can reach the services' public port 8000, or Nextcloud from outside its namespace; `kubectl port-forward` reaches them without crossing the policies (10.8).
+The data tier needs no DNS and no egress at all. The internal port 8001 of watchman and observer only accepts the pods that call it, and only Ollama reaches the Internet, to download its model: Nextcloud's app store and update checks fail. From outside the apps namespace, only the pods of the `tailscale` namespace, the operator and its ingress proxies (10.10), reach Nextcloud's port 80 and the services' public port 8000, and nothing outside it reaches port 8001. `kubectl port-forward` reaches the pods without crossing the policies (10.8).
 
 **Order.** On K3s, NetworkPolicies created in a new namespace before any pod exists can leave the pods created afterwards without their rules, and then the traffic the policies allow is refused ([K3s issue 15039](https://github.com/k3s-io/k3s/issues/15039)). That is the order Terraform would follow on its own, so the policies of each namespace depend on its workloads: Terraform creates the data namespace's policies once PostgreSQL and Redis are ready, and the apps namespace's once every Deployment there is ready and its Jobs have finished.
 
-**Checking the paths.** [`terraform/check-paths.sh`](terraform/check-paths.sh), run after every fresh apply, proves the paths from inside the cluster. For each source, it starts a short-lived busybox pod in the apps namespace with the source's `app.kubernetes.io/name` label, so the policies treat it as that workload. The pod also has `app.kubernetes.io/part-of=path-check`, and since the Services select both `name` and `part-of=alexandria`, it never receives a Service's traffic. The pod tries each destination with `nc -z`: every path in the table above must be open, and a few others must be closed, such as the internal port 8001 from a service that does not call it, the data tier from `bootstrap`, the Internet from anything but Ollama, and everything from a pod that is none of the workloads. The script exits with an error if any result differs from what is expected. Where Ollama runs, it also checks Ollama's paths. On the lab:
+**Checking the paths.** [`terraform/check-paths.sh`](terraform/check-paths.sh), run after every fresh apply, proves the paths from inside the cluster. For each source, it starts a short-lived busybox pod in the apps namespace with the source's `app.kubernetes.io/name` label, so the policies treat it as that workload. The pod also has `app.kubernetes.io/part-of=path-check`, and since the Services select both `name` and `part-of=alexandria`, it never receives a Service's traffic. The pod tries each destination with `nc -z`: every path between the workloads in the table above must be open, and a few others must be closed, such as the internal port 8001 from a service that does not call it, the data tier from `bootstrap`, the Internet from anything but Ollama, and everything from a pod that is none of the workloads. The script exits with an error if any result differs from what is expected. Where Ollama runs, it also checks Ollama's paths. The paths from the `tailscale` namespace are checked through the ingress itself (10.10). On the lab:
 
 ```console
 $ terraform/check-paths.sh alexandria-lab alexandria-lab-data
@@ -1203,7 +1211,10 @@ Every pod runs without a service account token and without the Services' environ
 5. the `bootstrap` Job and, in prod, Ollama and the Job that downloads its model;
 6. watchman, librarian and observer;
 7. Nextcloud's cron and its webhook worker, after watchman, because Nextcloud never sends a failed webhook call again;
-8. the network policies of each namespace (10.7).
+8. the network policies of each namespace (10.7);
+9. the Ingress, which Terraform counts as created once its proxy is on the tailnet (10.10).
+
+The ProxyClass waits for nothing: it only takes effect when the Ingress names it.
 
 **After each apply.** `check-paths.sh` (10.7) proves the network paths, and `terraform plan -detailed-exitcode` exits with 0 when the cluster matches the code. From the laptop, `kubectl port-forward` reaches a Service without crossing the network policies:
 
@@ -1227,6 +1238,8 @@ Every container has requests below its limits, so every pod is Burstable: the sc
 | `ollama-pull` (prod) | 10m | 200m | 32Mi | 128Mi |
 | `postgres` | 100m | 1 | 192Mi | 768Mi |
 | `redis` | 25m | 250m | 32Mi | 192Mi |
+| the Tailscale operator | 50m | 500m | 64Mi | 256Mi |
+| each ingress proxy (ProxyClass) | 20m | 500m | 48Mi | 256Mi |
 
 Each namespace's ResourceQuota caps what its pods may reserve together:
 
@@ -1236,7 +1249,123 @@ Each namespace's ResourceQuota caps what its pods may reserve together:
 | `alexandria-data` | 200m | 256Mi | 2 | 1Gi |
 | `alexandria-lab` | 600m | 1280Mi | 5 | 5Gi |
 | `alexandria-lab-data` | 200m | 256Mi | 2 | 1Gi |
+| `tailscale` (the operator and the proxies of both environments) | 200m | 256Mi | 2 | 1Gi |
 
-Together the quotas let the pods reserve at most 2 CPUs and 4 GiB, within what the node can schedule (10.1), so prod and the lab always fit side by side. The limits add up to more: the containers rarely reach them all at once, and the memory limit around all the pods protects the Pi if they do. Prod's apps quota leaves room for a second librarian pod while a new image rolls out, and the Jobs count only while they run. The LimitRange of each namespace gives a container without its own values (the probe pods of `check-paths.sh`) requests of 10m and 16Mi and limits of 100m and 64Mi, and caps the largest container at 2 CPUs and 3Gi in the apps namespace and 1 CPU and 1Gi in the data namespace.
+Together the quotas let the pods reserve at most 2.2 CPUs and about 4.3 GiB, within what the node can schedule (10.1), so prod and the lab always fit side by side. The limits add up to more: the containers rarely reach them all at once, and the memory limit around all the pods protects the Pi if they do. Prod's apps quota leaves room for a second librarian pod while a new image rolls out, and the Jobs count only while they run. The LimitRange of each namespace gives a container without its own values (the probe pods of `check-paths.sh`) requests of 10m and 16Mi and limits of 100m and 64Mi, and caps the largest container at 2 CPUs and 3Gi in the apps namespace, 1 CPU and 1Gi in the data namespace, and 500m and 256Mi in `tailscale`.
 
-Measured with `kubectl top pods` on the lab after a submission, a search and a move: about 1.2 GiB of memory in all, half of it in librarian, which keeps the embedding model in memory.
+Measured with `kubectl top pods` on the lab after a submission, a search and a move: about 1.2 GiB of memory in all, half of it in librarian, which keeps the embedding model in memory. Prod uses about the same when idle, with Ollama running and no model loaded. While it answers a question, Ollama grows to about 1.2 GiB and uses up to its 2 CPUs, and the first answer after a start, which loads the model, took about a minute. The operator and each proxy use a few tens of MiB.
+
+### 10.10 Ingress
+
+The platform is reached through the [Tailscale Kubernetes operator](https://tailscale.com/kb/1236/kubernetes-operator). For each Ingress of class `tailscale`, the operator runs a proxy that joins the tailnet as a device of its own, gets a Let's Encrypt certificate for `https://<name>.<tailnet>.ts.net` and passes each request to the Service of its path. No port is opened on the home router or on the node (10.1), and only the tailnet's devices can reach the address.
+
+**The operator** is a Helm release of the `tailscale-operator` chart, pinned to 1.106.4, declared in its own root (10.3). It runs in the `tailscale` namespace, which has its own LimitRange and ResourceQuota, and the proxies run there too. The OAuth client it logs in with is in the Secret `operator-oauth`, made by hand (10.12): the chart's `oauth` values stay unset, so the client secret never appears in Terraform's state, its plans or Helm's release history. The operator and its proxies run with `TS_NO_LOGS_NO_SUPPORT` and `TS_DISABLE_PORTMAPPER`, so they send no logs to Tailscale and ask the router for no port, and with requests and limits (10.9). The release has `prevent_destroy`: the operator is what removes a proxy and its device from the tailnet when an Ingress is deleted, so it must outlive the environments.
+
+**Each environment** has a ProxyClass named after its hostname, with the proxy's settings, and an Ingress named `alexandria` in its apps namespace:
+
+| | `prod` | `lab` |
+|---|---|---|
+| Address | `https://alexandria.<tailnet>.ts.net` | `https://alexandria-lab.<tailnet>.ts.net` |
+| Certificate | Let's Encrypt | Let's Encrypt's staging environment, which browsers don't trust |
+
+Let's Encrypt issues at most 5 identical certificates a week, which a lab applied and destroyed often would reach, so the lab uses its staging environment. The Ingress serves HTTPS on port 443 only, with `Prefix` paths (section 4.1):
+
+| Path | Service and port |
+|---|---|
+| `/` | `nextcloud`, 80 |
+| `/api/v1/submissions`, `/api/v1/collections`, `/api/v1/policies` | `watchman`, 8000 |
+| `/api/v1/search`, `/api/v1/questions`, `/api/v1/documents`, `/api/v1/reindex` | `librarian`, 8000 |
+| `/api/v1/usage`, `/api/v1/quotas`, `/api/v1/reports` | `observer`, 8000 |
+
+The internal port 8001 has no path: a request for `/internal/...` goes to Nextcloud, which answers 404, and the network policies refuse the proxies on port 8001 anyway (10.7). Funnel, which would open the address to the Internet (section 4.5), is not turned on: the Ingress has no `tailscale.com/funnel` annotation.
+
+**Nextcloud behind the proxy.** The proxy terminates TLS and passes the requests to Nextcloud over plain HTTP. Settings of the Nextcloud image, read on every request, make Nextcloud trust the proxy and write HTTPS links: `TRUSTED_PROXIES=10.42.0.0/16` (the pod range, where the proxies are) and `OVERWRITEPROTOCOL=https`. `OVERWRITECLIURL=https://<name>.<tailnet>.ts.net` is the address that Nextcloud's command line uses in its links. The address is already one of Nextcloud's trusted domains (10.8).
+
+**Checks.** On the lab, through its Ingress, with `curl -k` for the staging certificate: `status.php` reports Nextcloud installed, and a request for `/` is redirected to `https://<name>.<tailnet>.ts.net/login`. alice lists the 6 collections and submits a file, whose quota check passes (watchman reached observer's port 8001 inside the cluster). carol approves it at `/api/v1/submissions/<id>/approve`, alice finds it with `/api/v1/search?q=...` and sees it counted at `/api/v1/usage/me`, and her question fails with "The language model is not available", as in CI. `/internal/quota-checks` gets Nextcloud's 404 page. A probe pod in the `tailscale` namespace reaches ports 80 and 8000 and is refused on port 8001 and on the data tier. The proxy runs in userspace mode, without privileges or an init container. `terraform output -raw url` gives the address for a browser or a script, and the Ingress's status holds the same host name.
+
+Destroying the lab deletes its Ingress first: the operator removes the lab's proxy and its device from the tailnet, and Terraform then deletes the ProxyClass and the rest.
+
+### 10.11 Variables and outputs
+
+**Platform root** (`terraform/`):
+
+| Variable | Type | Default | Description |
+|---|---|---|---|
+| `kubeconfig_path` | string | `~/.kube/config` | Path of the kubeconfig file that reaches the cluster |
+| `kube_context` | string | `alexandria` | Context of the kubeconfig file to use |
+| `tailnet_domain` | string, sensitive | none, set in `terraform.tfvars` | The tailnet's MagicDNS suffix, `<name>.ts.net`, part of the environment's address |
+| `secrets` | object of 14 strings, sensitive | none, set in `terraform.tfvars` | The passwords and tokens, the same values as in `.env.example` (10.5) |
+| `image_tag` | string | `sha-ae01dcd` | Tag of the watchman, librarian and observer images (9.3) |
+| `nextcloud_admin_user` | string | `admin` | Name of Nextcloud's administrator, created at the installation |
+| `library_collections` | string | `Manuals,Invoices,Contracts,Medical,School,Taxes` | Top-level folders of the library that accept submissions |
+| `monthly_cost_eur` | string | `5.40` | Running cost of the platform a month, which observer's report splits among the members |
+| `ollama_model` | string | `qwen2.5:1.5b` | Model that Ollama downloads and librarian answers questions with (prod) |
+
+| Output | Value in the lab |
+|---|---|
+| `workspace` | `lab` |
+| `apps_namespace` | `alexandria-lab` |
+| `data_namespace` | `alexandria-lab-data` |
+| `persistent_volume_claims` | The namespace of each volume, by name |
+| `postgres_address` | `postgres.alexandria-lab-data.svc.cluster.local:5432` |
+| `redis_address` | `redis.alexandria-lab-data.svc.cluster.local:6379` |
+| `nextcloud_address` | `nextcloud.alexandria-lab.svc.cluster.local:80` |
+| `service_addresses` | The address of each service's public API inside the cluster, by name |
+| `ingress_hostname` | `alexandria-lab` |
+| `url` | `https://alexandria-lab.<tailnet>.ts.net`, sensitive |
+
+`url` is sensitive because it holds the tailnet's name, so `terraform output` hides it. `terraform -chdir=terraform output -raw url` prints it.
+
+**Operator root** (`terraform/operator/`):
+
+| Variable | Type | Default | Description |
+|---|---|---|---|
+| `kubeconfig_path` | string | `~/.kube/config` | Path of the kubeconfig file that reaches the cluster |
+| `kube_context` | string | `alexandria` | Context of the kubeconfig file to use |
+| `chart_version` | string | `1.106.4` | Version of the `tailscale-operator` chart, which is also the version of the operator and of its proxies |
+
+| Output | Value |
+|---|---|
+| `namespace` | `tailscale` |
+| `chart_version` | `1.106.4` |
+| `ingress_class` | `tailscale` |
+
+### 10.12 Applying from scratch
+
+Outside this repository: the cluster of 10.1 with its kubeconfig, and a tailnet with MagicDNS and HTTPS certificates turned on, whose policy defines the tag `tag:k8s-operator` and lets it own `tag:k8s`, the tag of the proxies.
+
+By hand, once, the objects that Terraform never manages:
+
+1. The namespace of Terraform's state (10.4):
+
+   ```bash
+   kubectl --context alexandria create namespace terraform-state
+   ```
+
+2. `terraform/terraform.tfvars`, with the command of 10.5.
+3. An OAuth client for the operator, on Tailscale's admin console (Settings, Trust credentials): write access to Devices → Core, Keys → Auth Keys and General → Services, with the tag `tag:k8s-operator`. Keys → OAuth Keys is a different scope: with it instead of Auth Keys, the operator cannot create its auth key and stops with "creating operator authkey: not found (404)".
+4. The operator's namespace and the client's Secret. The commands read the secret without echoing it or putting it on a command line, and no other copy is kept: if it is lost, a new client takes a minute.
+
+   ```bash
+   kubectl --context alexandria create namespace tailscale
+   read -r -p "Client ID: " id
+   read -r -s -p "Client secret: " secret; echo
+   printf '%s' "$secret" | kubectl --context alexandria -n tailscale create secret generic operator-oauth \
+     --from-literal=client_id="$id" --from-file=client_secret=/dev/stdin
+   unset id secret
+   ```
+
+Then the operator, and prod:
+
+```bash
+terraform -chdir=terraform/operator init
+terraform -chdir=terraform/operator apply
+
+terraform -chdir=terraform init
+terraform -chdir=terraform workspace new prod   # creates the workspace and selects it
+terraform -chdir=terraform apply
+terraform/check-paths.sh alexandria alexandria-data
+terraform -chdir=terraform plan -detailed-exitcode   # exits with 0: the cluster matches the code
+```
+
+The first apply of prod takes several minutes: Nextcloud installs itself, and the Pi downloads Ollama's image and model. The first request to the address then waits for its certificate. The lab is applied the same way from its own workspace, and destroyed afterwards (10.6).
