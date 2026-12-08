@@ -46,3 +46,28 @@ module "network" {
   data_namespace = local.env.data_namespace
   quotas         = local.env.quotas
 }
+
+# Kubernetes Secrets of the data tier, built from var.secrets. They and the
+# rest of what Terraform writes into the cluster are kept in its state.
+locals {
+  postgres_secret = {
+    POSTGRES_PASSWORD     = var.secrets.postgres_password
+    NEXTCLOUD_DB_PASSWORD = var.secrets.nextcloud_db_password
+    WATCHMAN_DB_PASSWORD  = var.secrets.watchman_db_password
+    LIBRARIAN_DB_PASSWORD = var.secrets.librarian_db_password
+    OBSERVER_DB_PASSWORD  = var.secrets.observer_db_password
+  }
+  redis_secret = {
+    REDIS_PASSWORD = var.secrets.redis_password
+  }
+}
+
+module "persistence" {
+  source = "./modules/persistence"
+
+  namespace       = module.network.data_namespace
+  postgres_secret = local.postgres_secret
+  redis_secret    = local.redis_secret
+  # The same script as in compose, never a copy.
+  postgres_init_script = file("${path.module}/../compose/postgres/initdb/01-databases.sh")
+}
