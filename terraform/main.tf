@@ -6,6 +6,8 @@ locals {
     prod = {
       apps_namespace = "alexandria"
       data_namespace = "alexandria-data"
+      # Runs Ollama and downloads its model.
+      llm = true
       # Adds the guard below.
       protect = true
       quotas = {
@@ -16,7 +18,9 @@ locals {
     lab = {
       apps_namespace = "alexandria-lab"
       data_namespace = "alexandria-lab-data"
-      protect        = false
+      # Without the language model the questions fail, as in CI.
+      llm     = false
+      protect = false
       quotas = {
         apps = { requests_cpu = "600m", requests_memory = "1280Mi", limits_cpu = "5", limits_memory = "5Gi" }
         data = { requests_cpu = "200m", requests_memory = "256Mi", limits_cpu = "2", limits_memory = "1Gi" }
@@ -67,7 +71,9 @@ locals {
 module "persistence" {
   source = "./modules/persistence"
 
-  namespace       = module.network.data_namespace
+  data_namespace  = module.network.data_namespace
+  apps_namespace  = module.network.apps_namespace
+  llm             = local.env.llm
   postgres_secret = local.postgres_secret
   redis_secret    = local.redis_secret
   # The same script as in compose, never a copy.
