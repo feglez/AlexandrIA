@@ -27,3 +27,13 @@ output "redis_address" {
   description = "Redis's address inside the cluster."
   value       = module.persistence.redis_address
 }
+
+output "nextcloud_address" {
+  description = "Nextcloud's address inside the cluster."
+  value       = module.compute.nextcloud_address
+}
+
+output "service_addresses" {
+  description = "Address of each service's public API inside the cluster."
+  value       = module.compute.service_addresses
+}

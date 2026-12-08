@@ -917,7 +917,7 @@ To run the local environment with published images instead of building them, set
 
 ## 10. Infrastructure as code
 
-The platform on the Raspberry Pi is declared with [Terraform](https://developer.hashicorp.com/terraform) in [`terraform/`](terraform). This section describes the cluster it runs on, how the layers of a public cloud map to it, the layout of the code, where Terraform keeps its state, how the secrets are handled, the two environments and the network policies. The Terraform code declares the namespaces and the data tier (PostgreSQL and Redis).
+The platform on the Raspberry Pi is declared with [Terraform](https://developer.hashicorp.com/terraform) in [`terraform/`](terraform). This section describes the cluster it runs on, how the layers of a public cloud map to it, the layout of the code, where Terraform keeps its state, how the secrets are handled, the two environments, the network policies, the workloads and their resources. The Terraform code declares the namespaces, the data tier (PostgreSQL and Redis), Nextcloud, the three services and the language model.
 
 ### 10.1 The private cloud
 
@@ -951,7 +951,7 @@ The layers of a public cloud have an equivalent on a single K3s node:
 ```
 terraform/
 ├── providers.tf              versions of Terraform and the provider, the state backend, the kubernetes provider
-├── main.tf                   the environments, the guard against destroying prod, the modules
+├── main.tf                   the environments, the guard against destroying prod, the Secrets, the modules
 ├── variables.tf              the root's variables
 ├── outputs.tf                the root's outputs
 ├── terraform.tfvars.example  placeholders for terraform.tfvars, which is never committed
@@ -959,12 +959,14 @@ terraform/
 ├── check-paths.sh            checks the network policies from inside the cluster (10.7)
 └── modules/
     ├── network/              namespaces, LimitRanges, ResourceQuotas and NetworkPolicies
-    └── persistence/          PostgreSQL and Redis: their Secrets, volumes, Deployments and Services
+    ├── persistence/          every volume, and PostgreSQL and Redis with their Secrets and Services
+    └── compute/              the applications, with their Secrets and Services:
+        ├── nextcloud.tf      Nextcloud, its cron and its webhook worker
+        ├── services.tf       the bootstrap Job, watchman, librarian and observer
+        └── ollama.tf         Ollama and the Job that downloads its model
 ```
 
-Each module has its own `main.tf`, `variables.tf` and `outputs.tf`, and configures no provider. The root passes them the environment's settings and each other's outputs. It reads the PostgreSQL init script of the local environment, [`compose/postgres/initdb/01-databases.sh`](compose/postgres/initdb/01-databases.sh), with `file()`, and the persistence module mounts it from a ConfigMap, so the cluster and compose create the databases with the same script.
-
-PostgreSQL and Redis are Deployments with the `Recreate` strategy, so two pods never share a volume, and their volumes are PersistentVolumeClaims declared in Terraform. Every Deployment states `replicas = 1`, so a manual change of the replica count shows up in `terraform plan`. The images are the ones pinned in `compose.yaml`, no pod mounts a service account token, and every container has requests below its limits.
+Each module has its own `main.tf`, `variables.tf` and `outputs.tf`, and configures no provider; the compute module keeps its workloads in three more files. The root passes the modules the environment's settings and each other's outputs. It also reads two scripts of the local environment with `file()`, the PostgreSQL init script [`compose/postgres/initdb/01-databases.sh`](compose/postgres/initdb/01-databases.sh) and Nextcloud's post-installation hook [`compose/nextcloud/hooks/post-installation/10-alexandria.sh`](compose/nextcloud/hooks/post-installation/10-alexandria.sh), and the modules mount them from ConfigMaps, so the cluster and compose set up the databases and Nextcloud with the same scripts.
 
 ### 10.4 Remote state and locking
 
@@ -1058,7 +1060,7 @@ Every value in secrets needs at least 10 letters, digits, "-" or "_", and
 none may be a placeholder. Fill terraform.tfvars as README section 10.5 says.
 ```
 
-The root module turns the values into Kubernetes Secrets (`postgres` and `redis` in the data namespace), and the pods read them only through Secret references, never as plain values in their spec. The kubeconfig stays in `~/.kube/config`, outside the repository. Neither scan finds anything committed:
+The root module turns the values into Kubernetes Secrets: `postgres` and `redis` in the data namespace, and in the apps namespace one for each pod that needs any (`nextcloud`, `bootstrap`, `watchman`, `librarian` and `observer`), with only the keys that pod reads. The services' database and Redis URLs are built there too, as in compose. The pods read the Secrets only through Secret references, never as plain values in their spec. The kubeconfig stays in `~/.kube/config`, outside the repository. Neither scan finds anything committed:
 
 ```bash
 git ls-files | grep -E '\.tfvars$|\.tfvars\.json$|\.tfstate'
@@ -1074,6 +1076,7 @@ The same code is applied to two environments, one Terraform workspace each, with
 | Use | The platform the members use | A copy of the platform to try a change: it exists only while it is used, and is destroyed afterwards |
 | Apps namespace | `alexandria` | `alexandria-lab` |
 | Data namespace | `alexandria-data` | `alexandria-lab-data` |
+| Language model (Ollama) | yes | no: questions fail, as in CI |
 | Guard against `destroy` | yes | no |
 
 `main.tf` holds a map with what differs between them and picks the entry of the current workspace (`terraform.workspace`). Any other workspace, Terraform's `default` included, fails with "Invalid index", so nothing is ever applied outside these two pairs of namespaces.
@@ -1113,35 +1116,127 @@ Every namespace starts with a `default-deny` policy: no pod receives or sends an
 
 | Policy (pods) | Ingress allowed | Egress allowed |
 |---|---|---|
-| `default-deny` (every pod of `alexandria-data`) | none | none |
+| `default-deny` (every pod of the namespace, in both namespaces) | none | none |
+| `allow-dns` (every pod of the apps namespace) | — | DNS (UDP and TCP 53) to CoreDNS in `kube-system` |
 | `postgres` | port 5432 from the pods `nextcloud`, `nextcloud-cron`, `nextcloud-webhooks`, `watchman`, `librarian` and `observer` of the apps namespace | none |
 | `redis` | port 6379 from the same six | none |
+| `nextcloud` | port 80 from `watchman`, `librarian`, `observer` and `bootstrap` | PostgreSQL, Redis |
+| `nextcloud-cron`, `nextcloud-webhooks` | none | PostgreSQL, Redis, watchman's port 8001 (the webhook calls) |
+| `bootstrap` | none | Nextcloud's port 80 |
+| `watchman` | port 8001 from `nextcloud-cron` and `nextcloud-webhooks` | Nextcloud's port 80, observer's port 8001 (the quota check), PostgreSQL, Redis |
+| `librarian` | none | Nextcloud's port 80, Ollama's port 11434 (prod), PostgreSQL, Redis |
+| `observer` | port 8001 from `watchman` | Nextcloud's port 80, PostgreSQL, Redis |
+| `ollama` (prod) | port 11434 from `librarian` and `ollama-pull` | HTTPS (port 443) to the Internet, but not to private, shared or link-local addresses |
+| `ollama-pull` (prod) | none | Ollama's port 11434 |
 
-The data tier needs no DNS and no egress at all.
+The data tier needs no DNS and no egress at all. The internal port 8001 of watchman and observer only accepts the pods that call it, and only Ollama reaches the Internet, to download its model: Nextcloud's app store and update checks fail. No pod can reach the services' public port 8000, or Nextcloud from outside its namespace; `kubectl port-forward` reaches them without crossing the policies (10.8).
 
-**Order.** On K3s, NetworkPolicies created in a new namespace before any pod exists can leave the pods created afterwards without their rules, and then the traffic the policies allow is refused ([K3s issue 15039](https://github.com/k3s-io/k3s/issues/15039)). That is the order Terraform would follow on its own, so the policies of each namespace depend on its workloads: Terraform creates PostgreSQL and Redis, waits until they are ready, and only then creates the data namespace's policies.
+**Order.** On K3s, NetworkPolicies created in a new namespace before any pod exists can leave the pods created afterwards without their rules, and then the traffic the policies allow is refused ([K3s issue 15039](https://github.com/k3s-io/k3s/issues/15039)). That is the order Terraform would follow on its own, so the policies of each namespace depend on its workloads: Terraform creates the data namespace's policies once PostgreSQL and Redis are ready, and the apps namespace's once every Deployment there is ready and its Jobs have finished.
 
-**Checking the paths.** [`terraform/check-paths.sh`](terraform/check-paths.sh), run after every fresh apply, proves the paths from inside the cluster. For each source, it starts a short-lived busybox pod in the apps namespace with the source's `app.kubernetes.io/name` label, so the policies treat it as that workload. The pod also has `app.kubernetes.io/part-of=path-check`, and since the Services select both `name` and `part-of=alexandria`, it never receives a Service's traffic. The pod tries each destination with `nc -z`, and the script exits with an error if any result differs from what is expected. On the lab:
+**Checking the paths.** [`terraform/check-paths.sh`](terraform/check-paths.sh), run after every fresh apply, proves the paths from inside the cluster. For each source, it starts a short-lived busybox pod in the apps namespace with the source's `app.kubernetes.io/name` label, so the policies treat it as that workload. The pod also has `app.kubernetes.io/part-of=path-check`, and since the Services select both `name` and `part-of=alexandria`, it never receives a Service's traffic. The pod tries each destination with `nc -z`: every path in the table above must be open, and a few others must be closed, such as the internal port 8001 from a service that does not call it, the data tier from `bootstrap`, the Internet from anything but Ollama, and everything from a pod that is none of the workloads. The script exits with an error if any result differs from what is expected. Where Ollama runs, it also checks Ollama's paths. On the lab:
 
 ```console
 $ terraform/check-paths.sh alexandria-lab alexandria-lab-data
-Allowed: the apps that use the data tier reach PostgreSQL and Redis
+No Ollama in alexandria-lab: its paths are not checked
+Each workload reaches what it uses (open) and is refused a few other paths (closed)
 ok    nextcloud           -> postgres.alexandria-lab-data:5432    open
 ok    nextcloud           -> redis.alexandria-lab-data:6379       open
+ok    nextcloud           -> registry.ollama.ai:443               closed
 ok    nextcloud-cron      -> postgres.alexandria-lab-data:5432    open
 ok    nextcloud-cron      -> redis.alexandria-lab-data:6379       open
+ok    nextcloud-cron      -> watchman.alexandria-lab:8001         open
 ok    nextcloud-webhooks  -> postgres.alexandria-lab-data:5432    open
 ok    nextcloud-webhooks  -> redis.alexandria-lab-data:6379       open
-ok    watchman            -> postgres.alexandria-lab-data:5432    open
-ok    watchman            -> redis.alexandria-lab-data:6379       open
-ok    librarian           -> postgres.alexandria-lab-data:5432    open
-ok    librarian           -> redis.alexandria-lab-data:6379       open
-ok    observer            -> postgres.alexandria-lab-data:5432    open
-ok    observer            -> redis.alexandria-lab-data:6379       open
-Denied: everything else
+ok    nextcloud-webhooks  -> watchman.alexandria-lab:8001         open
+ok    bootstrap           -> nextcloud.alexandria-lab:80          open
 ok    bootstrap           -> postgres.alexandria-lab-data:5432    closed
 ok    bootstrap           -> redis.alexandria-lab-data:6379       closed
+ok    watchman            -> nextcloud.alexandria-lab:80          open
+ok    watchman            -> observer.alexandria-lab:8001         open
+ok    watchman            -> postgres.alexandria-lab-data:5432    open
+ok    watchman            -> redis.alexandria-lab-data:6379       open
+ok    watchman            -> registry.ollama.ai:443               closed
+ok    librarian           -> nextcloud.alexandria-lab:80          open
+ok    librarian           -> postgres.alexandria-lab-data:5432    open
+ok    librarian           -> redis.alexandria-lab-data:6379       open
+ok    librarian           -> observer.alexandria-lab:8001         closed
+ok    observer            -> nextcloud.alexandria-lab:80          open
+ok    observer            -> postgres.alexandria-lab-data:5432    open
+ok    observer            -> redis.alexandria-lab-data:6379       open
+ok    observer            -> watchman.alexandria-lab:8001         closed
+A pod that is none of the workloads reaches nothing
+ok    path-check          -> nextcloud.alexandria-lab:80          closed
 ok    path-check          -> postgres.alexandria-lab-data:5432    closed
 ok    path-check          -> redis.alexandria-lab-data:6379       closed
 Every path is as expected
 ```
+
+### 10.8 Compute and persistence
+
+Every container of the local environment (7.2) runs on the cluster, with the same image:
+
+| Workload | Kind | Image | Volumes | Updates |
+|---|---|---|---|---|
+| `postgres` (data namespace) | Deployment | `pgvector/pgvector:0.8.7-pg17-trixie` | `postgres-data` (10 GiB) | Recreate |
+| `redis` (data namespace) | Deployment | `redis:8.8.4-alpine` | `redis-data` (1 GiB) | Recreate |
+| `nextcloud` | Deployment | `nextcloud:35.0.3-apache` | `nextcloud-html` (5 GiB), with `nextcloud-data` (50 GiB) mounted at its `data` folder | Recreate |
+| `nextcloud-cron`, `nextcloud-webhooks` | Deployment | `nextcloud:35.0.3-apache` | Nextcloud's two | Rolling update |
+| `bootstrap` | Job | watchman's image | none | Runs once, when it is created |
+| `watchman`, `librarian`, `observer` | Deployment | `ghcr.io/feglez/alexandria-<service>:<image_tag>` | a small `/tmp` (emptyDir) | Rolling update |
+| `ollama` (prod) | Deployment | `ollama/ollama:0.40.16` | `ollama-models` (10 GiB) | Recreate |
+| `ollama-pull` (prod) | Job | `ollama/ollama:0.40.16` | none | Runs once, when it is created |
+
+The volumes are PersistentVolumeClaims declared in Terraform, so they are in its state and `destroy` deletes them. A StatefulSet would create its claims by itself, outside the state, and they would survive a `destroy`. PostgreSQL, Redis, Nextcloud and Ollama use the `Recreate` strategy, so an old and a new pod of the same workload never run from the same volume at once. Every Deployment states `replicas = 1`, so a manual change of the replica count shows up in `terraform plan`. The variable `image_tag` picks the services' images: a tag that CI published for a commit of `main` (`sha-<commit>`, 9.3).
+
+Every pod runs without a service account token and without the Services' environment variables, and every container has requests below its limits (10.9). watchman, librarian, observer and `bootstrap` run as the images' user 10001 with a read-only root filesystem, no Linux capabilities and no privilege escalation. librarian also gets `EMBEDDING_THREADS=1` and `OLLAMA_NUM_THREAD=2`, Ollama's CPU limit (5.3), which compose leaves unset, so that no thread waits for a CPU.
+
+**Nextcloud** installs itself on the first start, as in compose, with three trusted domains: `localhost`, `nextcloud` (the name the services use) and the environment's address, `<hostname>.<tailnet>.ts.net`, which is known before anything serves it. The services' links (`PUBLIC_BASE_URL`) use the same address. The post-installation hook comes from compose's file (10.3). Its cron and its webhook worker are separate Deployments that use Nextcloud's volumes.
+
+**The Jobs.** `bootstrap` runs once, when Terraform creates it, and the services start after it (compose runs it on every start). `ollama-pull` downloads the model once, and librarian starts after it, as in compose. The lab has no language model, so its questions fail with "The language model is not available", as in CI.
+
+**Start order.** Terraform follows compose's order through references and `depends_on`, and waits until each Deployment is ready, and each Job has finished, before it creates what comes after:
+
+1. the namespaces, with their LimitRange and ResourceQuota;
+2. the Secrets, the ConfigMaps and the volumes;
+3. PostgreSQL and Redis;
+4. Nextcloud, which installs itself (several minutes on the Pi);
+5. the `bootstrap` Job and, in prod, Ollama and the Job that downloads its model;
+6. watchman, librarian and observer;
+7. Nextcloud's cron and its webhook worker, after watchman, because Nextcloud never sends a failed webhook call again;
+8. the network policies of each namespace (10.7).
+
+**After each apply.** `check-paths.sh` (10.7) proves the network paths, and `terraform plan -detailed-exitcode` exits with 0 when the cluster matches the code. From the laptop, `kubectl port-forward` reaches a Service without crossing the network policies:
+
+```bash
+kubectl --context alexandria -n alexandria-lab port-forward service/watchman 18081:8000
+curl -u alice http://127.0.0.1:18081/api/v1/collections
+```
+
+### 10.9 Resources
+
+Every container has requests below its limits, so every pod is Burstable: the scheduler reserves the requests, and a container may use up to its limits when the node has room. If memory runs short, the kernel stops one of these pods before the Pi's own services (10.1).
+
+| Container | CPU request | CPU limit | Memory request | Memory limit |
+|---|---|---|---|---|
+| `nextcloud` | 200m | 1 | 256Mi | 1Gi |
+| `nextcloud-cron`, `nextcloud-webhooks` (each) | 10m | 500m | 48Mi | 256Mi |
+| `bootstrap` | 50m | 500m | 64Mi | 256Mi |
+| `watchman`, `observer` (each) | 50m | 500m | 96Mi | 384Mi |
+| `librarian` | 200m | 1 | 512Mi | 1536Mi |
+| `ollama` (prod) | 250m | 2 | 512Mi | 3Gi |
+| `ollama-pull` (prod) | 10m | 200m | 32Mi | 128Mi |
+| `postgres` | 100m | 1 | 192Mi | 768Mi |
+| `redis` | 25m | 250m | 32Mi | 192Mi |
+
+Each namespace's ResourceQuota caps what its pods may reserve together:
+
+| Namespace | CPU requests | Memory requests | CPU limits | Memory limits |
+|---|---|---|---|---|
+| `alexandria` | 1 | 2304Mi | 8 | 9Gi |
+| `alexandria-data` | 200m | 256Mi | 2 | 1Gi |
+| `alexandria-lab` | 600m | 1280Mi | 5 | 5Gi |
+| `alexandria-lab-data` | 200m | 256Mi | 2 | 1Gi |
+
+Together the quotas let the pods reserve at most 2 CPUs and 4 GiB, within what the node can schedule (10.1), so prod and the lab always fit side by side. The limits add up to more: the containers rarely reach them all at once, and the memory limit around all the pods protects the Pi if they do. Prod's apps quota leaves room for a second librarian pod while a new image rolls out, and the Jobs count only while they run. The LimitRange of each namespace gives a container without its own values (the probe pods of `check-paths.sh`) requests of 10m and 16Mi and limits of 100m and 64Mi, and caps the largest container at 2 CPUs and 3Gi in the apps namespace and 1 CPU and 1Gi in the data namespace.
+
+Measured with `kubectl top pods` on the lab after a submission, a search and a move: about 1.2 GiB of memory in all, half of it in librarian, which keeps the embedding model in memory.

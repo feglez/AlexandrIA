@@ -52,3 +52,33 @@ variable "secrets" {
     error_message = "Every value in secrets needs at least 10 letters, digits, \"-\" or \"_\", and none may be a placeholder. Fill terraform.tfvars as README section 10.5 says."
   }
 }
+
+variable "image_tag" {
+  description = "Tag of the watchman, librarian and observer images on GitHub Container Registry, published by CI."
+  type        = string
+  default     = "sha-ae01dcd"
+}
+
+variable "nextcloud_admin_user" {
+  description = "Name of Nextcloud's administrator, created at the installation."
+  type        = string
+  default     = "admin"
+}
+
+variable "library_collections" {
+  description = "Top-level folders of the library that accept submissions, separated by commas."
+  type        = string
+  default     = "Manuals,Invoices,Contracts,Medical,School,Taxes"
+}
+
+variable "monthly_cost_eur" {
+  description = "Running cost of the platform in euros a month, which observer's monthly report splits among the members."
+  type        = string
+  default     = "5.40"
+}
+
+variable "ollama_model" {
+  description = "Model that Ollama downloads and librarian answers questions with (prod only)."
+  type        = string
+  default     = "qwen2.5:1.5b"
+}

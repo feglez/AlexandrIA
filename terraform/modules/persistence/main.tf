@@ -22,6 +22,19 @@ locals {
       "app.kubernetes.io/part-of" = "alexandria"
     }
   }
+
+  # Every volume of the platform, with its namespace and size. The data
+  # tier's are used here; Nextcloud's and the language model's by the compute
+  # module.
+  volumes = merge(
+    {
+      postgres-data  = { namespace = var.data_namespace, size = "10Gi" }
+      redis-data     = { namespace = var.data_namespace, size = "1Gi" }
+      nextcloud-html = { namespace = var.apps_namespace, size = "5Gi" }
+      nextcloud-data = { namespace = var.apps_namespace, size = "50Gi" }
+    },
+    var.llm ? { ollama-models = { namespace = var.apps_namespace, size = "10Gi" } } : {},
+  )
 }
 
 # --- Secrets and configuration -----------------------------------------------
@@ -31,7 +44,7 @@ locals {
 resource "kubernetes_secret_v1" "postgres" {
   metadata {
     name      = "postgres"
-    namespace = var.namespace
+    namespace = var.data_namespace
   }
 
   data = var.postgres_secret
@@ -40,7 +53,7 @@ resource "kubernetes_secret_v1" "postgres" {
 resource "kubernetes_secret_v1" "redis" {
   metadata {
     name      = "redis"
-    namespace = var.namespace
+    namespace = var.data_namespace
   }
 
   data = var.redis_secret
@@ -51,7 +64,7 @@ resource "kubernetes_secret_v1" "redis" {
 resource "kubernetes_config_map_v1" "postgres_initdb" {
   metadata {
     name      = "postgres-initdb"
-    namespace = var.namespace
+    namespace = var.data_namespace
   }
 
   data = {
@@ -62,14 +75,11 @@ resource "kubernetes_config_map_v1" "postgres_initdb" {
 # --- Volumes -----------------------------------------------------------------
 
 resource "kubernetes_persistent_volume_claim_v1" "this" {
-  for_each = {
-    postgres-data = "10Gi"
-    redis-data    = "1Gi"
-  }
+  for_each = local.volumes
 
   metadata {
     name      = each.key
-    namespace = var.namespace
+    namespace = each.value.namespace
     labels = {
       "app.kubernetes.io/part-of" = "alexandria"
     }
@@ -80,7 +90,7 @@ resource "kubernetes_persistent_volume_claim_v1" "this" {
     storage_class_name = "local-path"
     resources {
       requests = {
-        storage = each.value
+        storage = each.value.size
       }
     }
   }
@@ -94,7 +104,7 @@ resource "kubernetes_persistent_volume_claim_v1" "this" {
 resource "kubernetes_deployment_v1" "postgres" {
   metadata {
     name      = "postgres"
-    namespace = var.namespace
+    namespace = var.data_namespace
     labels    = local.labels.postgres
   }
 
@@ -191,7 +201,7 @@ resource "kubernetes_deployment_v1" "postgres" {
 resource "kubernetes_service_v1" "postgres" {
   metadata {
     name      = "postgres"
-    namespace = var.namespace
+    namespace = var.data_namespace
     labels    = local.labels.postgres
   }
 
@@ -212,7 +222,7 @@ resource "kubernetes_service_v1" "postgres" {
 resource "kubernetes_deployment_v1" "redis" {
   metadata {
     name      = "redis"
-    namespace = var.namespace
+    namespace = var.data_namespace
     labels    = local.labels.redis
   }
 
@@ -308,7 +318,7 @@ resource "kubernetes_deployment_v1" "redis" {
 resource "kubernetes_service_v1" "redis" {
   metadata {
     name      = "redis"
-    namespace = var.namespace
+    namespace = var.data_namespace
     labels    = local.labels.redis
   }
 
