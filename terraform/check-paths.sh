@@ -82,15 +82,42 @@ probe() {
 
 postgres="postgres.$data.svc.cluster.local:5432"
 redis="redis.$data.svc.cluster.local:6379"
+nextcloud="nextcloud.$apps.svc.cluster.local:80"
+watchman_internal="watchman.$apps.svc.cluster.local:8001"
+observer_internal="observer.$apps.svc.cluster.local:8001"
+ollama="ollama.$apps.svc.cluster.local:11434"
+# Only Ollama may reach the Internet, to download its model.
+internet="registry.ollama.ai:443"
 
-echo "Allowed: the apps that use the data tier reach PostgreSQL and Redis"
-for source in nextcloud nextcloud-cron nextcloud-webhooks watchman librarian observer; do
-  probe "$source" "$postgres=open" "$redis=open"
-done
+# Ollama runs only in the environments that have the language model.
+llm=false
+if kubectl --context "$context" -n "$apps" get service ollama >/dev/null 2>&1; then
+  llm=true
+  echo "Ollama runs in $apps: its paths are checked too"
+else
+  echo "No Ollama in $apps: its paths are not checked"
+fi
 
-echo "Denied: everything else"
-probe bootstrap "$postgres=closed" "$redis=closed"
-probe path-check "$postgres=closed" "$redis=closed"
+echo "Each workload reaches what it uses (open) and is refused a few other paths (closed)"
+probe nextcloud "$postgres=open" "$redis=open" "$internet=closed"
+probe nextcloud-cron "$postgres=open" "$redis=open" "$watchman_internal=open"
+probe nextcloud-webhooks "$postgres=open" "$redis=open" "$watchman_internal=open"
+probe bootstrap "$nextcloud=open" "$postgres=closed" "$redis=closed"
+probe watchman "$nextcloud=open" "$observer_internal=open" "$postgres=open" "$redis=open" \
+  "$internet=closed"
+librarian=("$nextcloud=open" "$postgres=open" "$redis=open" "$observer_internal=closed")
+if [[ $llm == true ]]; then
+  librarian+=("$ollama=open")
+fi
+probe librarian "${librarian[@]}"
+probe observer "$nextcloud=open" "$postgres=open" "$redis=open" "$watchman_internal=closed"
+if [[ $llm == true ]]; then
+  probe ollama "$internet=open"
+  probe ollama-pull "$ollama=open"
+fi
+
+echo "A pod that is none of the workloads reaches nothing"
+probe path-check "$nextcloud=closed" "$postgres=closed" "$redis=closed"
 
 if ((failures > 0)); then
   echo "$failures unexpected results" >&2

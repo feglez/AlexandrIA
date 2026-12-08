@@ -22,3 +22,13 @@ variable "data_workloads" {
   description = "Ids of the data namespace's workloads, created before its NetworkPolicies."
   type        = list(string)
 }
+
+variable "apps_workloads" {
+  description = "Ids of the apps namespace's workloads, created before its NetworkPolicies."
+  type        = list(string)
+}
+
+variable "llm" {
+  description = "Whether the environment runs the language model, whose pods get their own policies."
+  type        = bool
+}

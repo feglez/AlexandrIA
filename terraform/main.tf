@@ -57,8 +57,10 @@ module "network" {
   apps_namespace = local.env.apps_namespace
   data_namespace = local.env.data_namespace
   quotas         = local.env.quotas
+  llm            = local.env.llm
   # The NetworkPolicies of each namespace come after its workloads.
   data_workloads = module.persistence.workloads
+  apps_workloads = module.compute.workloads
 }
 
 # Kubernetes Secrets, built from var.secrets. They and the rest of what
