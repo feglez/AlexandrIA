@@ -27,3 +27,11 @@ output "service_addresses" {
     service.metadata[0].name => "${service.metadata[0].name}.${var.namespace}.svc.cluster.local:8000"
   }
 }
+
+output "public_services" {
+  description = "Port of the web interface or public API of each Service that the ingress routes to, by name. Each Service has the name of its workload."
+  value = {
+    for service in [kubernetes_service_v1.nextcloud, kubernetes_service_v1.watchman, kubernetes_service_v1.librarian, kubernetes_service_v1.observer] :
+    service.metadata[0].name => one([for port in service.spec[0].port : port.port if port.name == "http"])
+  }
+}

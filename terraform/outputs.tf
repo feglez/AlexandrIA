@@ -37,3 +37,14 @@ output "service_addresses" {
   description = "Address of each service's public API inside the cluster."
   value       = module.compute.service_addresses
 }
+
+output "ingress_hostname" {
+  description = "Device name of the environment's ingress on the tailnet."
+  value       = module.network.ingress_hostname
+}
+
+output "url" {
+  description = "Address of the environment, https://<ingress_hostname>.<tailnet_domain>. Sensitive because it holds the tailnet's name: read it with terraform output -raw url."
+  value       = "https://${local.public_host}"
+  sensitive   = true
+}
