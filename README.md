@@ -4,7 +4,7 @@
 
 > Cloud-native business layer on top of a self-hosted **Nextcloud**, running on a **Raspberry Pi 4** as an on-premises private cloud (K3s).
 >
-> Lab project for *Cloud Computing: Fundamentals and Infrastructures* (2026-27). **Current status: Hito 2 - packaging, local environment and continuous integration.** Every component of section 4 runs in the local environment of section 7.
+> Lab project for *Cloud Computing: Fundamentals and Infrastructures* (2026-27). **Current status: Hito 3 - infrastructure as code and the reconciler pattern.** The platform runs on the Raspberry Pi's K3s cluster, provisioned with Terraform (section 10), and section 11 shows Terraform finding and undoing changes made by hand.
 
 ## Table of contents
 
@@ -677,8 +677,9 @@ Only months that are over (UTC) have a report: the current month or a later one 
 ## 6. Engineering workflow
 
 - **Branching:** trunk-based with short-lived feature branches (`feat/...`, `fix/...`, `docs/...`, `build/...`, `ci/...`), squash-merged into a protected `main` through pull requests. Details in [CONTRIBUTING.md](CONTRIBUTING.md).
-- **Commits:** [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`, `build:` for images and compose, `ci:` for the workflow), with service scopes (`feat(watchman): ...`).
+- **Commits:** [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`, `build:` for images and compose, `ci:` for the workflow), with the service or area as scope (`feat(watchman): ...`, `feat(infra): ...` for the Terraform code).
 - **Merging:** a pull request can only be merged once the `ci-ok` check of the CI workflow is green (section 9). [PR #24](https://github.com/feglez/AlexandrIA/pull/24) shows it: its lint job failed, the merge button stayed disabled, and it was closed without merging.
+- **Infrastructure changes:** the Terraform code of section 10 changes through pull requests too, and CI checks its format and validates it (9.2). Each change is applied first to the `lab` environment from its branch and checked there: `check-paths.sh`, the change's own checks, and `terraform plan -detailed-exitcode`, which exits with 0 when the cluster matches the code. Then the lab is destroyed. `prod` is applied only from `main`, after the merge (10.6). A change made to the cluster by hand shows up in the next `terraform plan`, and `terraform apply` undoes it (section 11).
 - **User stories:** GitHub Issues created from the [user story template](.github/ISSUE_TEMPLATE/user_story.md), labelled `user-story`, with acceptance criteria and a task checklist, and assigned to a milestone per Hito. The initial backlog is in [`docs/backlog/`](docs/backlog).
 - **Pull requests:** [PR template](.github/PULL_REQUEST_TEMPLATE.md) linking the user story it closes.
 
