@@ -385,6 +385,17 @@ locals {
     "/api/v1/quotas"      = "observer"
     "/api/v1/reports"     = "observer"
   }
+
+  # Let's Encrypt allows 5 duplicate certificates a week, which a lab applied
+  # and destroyed often would reach, so the lab's certificates come from its
+  # staging environment. The field is written only when it is true: right
+  # after creating a ProxyClass, the operator rewrites it and drops the fields
+  # that are false, which would show as a change in every plan. Without it,
+  # the certificates come from the production environment.
+  staging_certificates = {
+    for field, value in { useLetsEncryptStagingEnvironment = true } :
+    field => value if var.lets_encrypt_staging
+  }
 }
 
 # Settings of the environment's proxy: requests and limits, no logs sent to
@@ -400,10 +411,7 @@ resource "kubernetes_manifest" "proxy_class" {
         "app.kubernetes.io/part-of" = "alexandria"
       }
     }
-    spec = {
-      # Let's Encrypt allows 5 duplicate certificates a week, which a lab
-      # applied and destroyed often would reach.
-      useLetsEncryptStagingEnvironment = var.lets_encrypt_staging
+    spec = merge(local.staging_certificates, {
       statefulSet = {
         pod = {
           tailscaleContainer = {
@@ -424,7 +432,7 @@ resource "kubernetes_manifest" "proxy_class" {
           }
         }
       }
-    }
+    })
   }
 }
 
