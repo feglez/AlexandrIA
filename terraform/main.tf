@@ -38,3 +38,11 @@ resource "terraform_data" "keep_prod" {
     prevent_destroy = true
   }
 }
+
+module "network" {
+  source = "./modules/network"
+
+  apps_namespace = local.env.apps_namespace
+  data_namespace = local.env.data_namespace
+  quotas         = local.env.quotas
+}
