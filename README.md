@@ -18,6 +18,7 @@
 8. [Container images](#8-container-images)
 9. [Continuous integration](#9-continuous-integration)
 10. [Infrastructure as code](#10-infrastructure-as-code)
+11. [Reconciler pattern: a drift experiment](#11-reconciler-pattern-a-drift-experiment)
 
 ---
 
@@ -957,6 +958,7 @@ terraform/
 ├── terraform.tfvars.example  placeholders for terraform.tfvars, which is never committed
 ├── .terraform.lock.hcl       provider versions and checksums
 ├── check-paths.sh            checks the network policies from inside the cluster (10.7)
+├── drift-experiment.sh       the drift experiment of section 11
 ├── modules/
 │   ├── network/              namespaces, LimitRanges, ResourceQuotas, NetworkPolicies, the ProxyClass and the Ingress
 │   ├── persistence/          every volume, and PostgreSQL and Redis with their Secrets and Services
@@ -1369,3 +1371,281 @@ terraform -chdir=terraform plan -detailed-exitcode   # exits with 0: the cluster
 ```
 
 The first apply of prod takes several minutes: Nextcloud installs itself, and the Pi downloads Ollama's image and model. The first request to the address then waits for its certificate. The lab is applied the same way from its own workspace, and destroyed afterwards (10.6).
+
+---
+
+## 11. Reconciler pattern: a drift experiment
+
+A reconciler compares the state a system should have, its desired state, with the state it observes, and acts until the two match. Terraform works this way each time it runs: the desired state is the code in `terraform/` with its variables, `terraform plan` reads every object it manages from the cluster and lists what differs from the code, and `terraform apply` changes the cluster until it matches. Kubernetes has reconcilers too, such as the one that keeps a Deployment's pods equal to its `replicas`, but they work from the objects stored in the cluster: when someone changes one of those objects by hand, Kubernetes takes the change as the new desired state. Terraform, whose desired state is in Git, sees it as drift.
+
+The experiment runs on the lab environment (10.6), so the members' platform is never touched, and it starts with no lab at all. It makes two changes by hand with `kubectl`, the cluster's command line:
+
+- **A security group rule.** observer's network policy lets only watchman reach its internal port 8001, where watchman asks for quota checks (10.7). The drift removes the sources (`from`) of that rule, so the policy accepts port 8001 from any source, and a pod in a namespace without policies of its own reaches it. The endpoint still asks for the internal token (5.4), but the network no longer keeps such pods away from it.
+- **The number of instances.** watchman is scaled down from 1 replica to 0.
+
+In phases 1, 2 and 4, a short-lived busybox pod in the `default` namespace, where no network policy applies, tries observer's port 8001 with `nc -z`. It shows what the rule means for the traffic: closed, then open, then closed again.
+
+[`terraform/drift-experiment.sh`](terraform/drift-experiment.sh) runs every phase (11.6). The outputs below come from its logs of 8 December 2026, cut where `...` stands, and the screenshots show the terminal at the end of each phase (phase 4 has two: the apply, and the checks after it).
+
+### 11.1 Desired state
+
+`terraform apply` creates the lab from nothing, in about 5 minutes on the Pi (about half of it is Nextcloud's installation). Right afterwards, `terraform plan -detailed-exitcode` finds no difference between the code and the cluster and exits with 0. The six Deployments are ready, every workload has its network policy, and the first ingress rule of observer's policy accepts port 8001 only from watchman's pods, so the probe pod is refused.
+
+```console
+$ terraform workspace select lab
+Switched to workspace "lab".
+$ terraform apply
+...
+Plan: 50 to add, 0 to change, 0 to destroy.
+...
+  Enter a value: yes
+...
+Apply complete! Resources: 50 added, 0 changed, 0 destroyed.
+...
+$ terraform plan -detailed-exitcode -input=false
+...
+No changes. Your infrastructure matches the configuration.
+
+Terraform has compared your real infrastructure against your configuration
+and found no differences, so no changes are needed.
+-> exit code: 0, as expected
+$ kubectl --context alexandria -n alexandria-lab get deployments,networkpolicies
+NAME                                 READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/librarian            1/1     1            1           39s
+deployment.apps/nextcloud            1/1     1            1           4m11s
+deployment.apps/nextcloud-cron       1/1     1            1           13s
+deployment.apps/nextcloud-webhooks   1/1     1            1           13s
+deployment.apps/observer             1/1     1            1           39s
+deployment.apps/watchman             1/1     1            1           39s
+
+NAME                                                 POD-SELECTOR                                AGE
+networkpolicy.networking.k8s.io/allow-dns            <none>                                      9s
+networkpolicy.networking.k8s.io/bootstrap            app.kubernetes.io/name=bootstrap            9s
+networkpolicy.networking.k8s.io/default-deny         <none>                                      10s
+networkpolicy.networking.k8s.io/librarian            app.kubernetes.io/name=librarian            9s
+networkpolicy.networking.k8s.io/nextcloud            app.kubernetes.io/name=nextcloud            9s
+networkpolicy.networking.k8s.io/nextcloud-cron       app.kubernetes.io/name=nextcloud-cron       9s
+networkpolicy.networking.k8s.io/nextcloud-webhooks   app.kubernetes.io/name=nextcloud-webhooks   10s
+networkpolicy.networking.k8s.io/observer             app.kubernetes.io/name=observer             9s
+networkpolicy.networking.k8s.io/watchman             app.kubernetes.io/name=watchman             9s
+$ kubectl --context alexandria -n alexandria-lab get networkpolicy observer -o 'jsonpath={.spec.ingress[0]}{"\n"}'
+{"from":[{"podSelector":{"matchExpressions":[{"key":"app.kubernetes.io/name","operator":"In","values":["watchman"]}]}}],"ports":[{"port":8001,"protocol":"TCP"}]}
+Reach check: a pod in the default namespace runs nc -z -w 3 observer.alexandria-lab.svc.cluster.local 8001
+-> observer's port 8001 from the default namespace: closed, as expected
+```
+
+![Phase 1, desired state: the plan finds no changes, every Deployment is ready and observer's port 8001 is closed to the probe pod](docs/images/hito3/1-desired-state.png)
+
+### 11.2 Drift
+
+The two changes are made with `kubectl`, outside Terraform. The patch's first operation, a `test`, makes it fail without changing anything unless the policy's first ingress rule is the one for port 8001. Afterwards the rule has no `from`, the probe pod gets through, and watchman has no pod left (`0/0`).
+
+```console
+$ kubectl --context alexandria -n alexandria-lab patch networkpolicy observer --type=json -p '[{"op":"test","path":"/spec/ingress/0/ports/0/port","value":8001},{"op":"remove","path":"/spec/ingress/0/from"}]'
+networkpolicy.networking.k8s.io/observer patched
+$ kubectl --context alexandria -n alexandria-lab scale deployment watchman --replicas=0
+deployment.apps/watchman scaled
+$ kubectl --context alexandria -n alexandria-lab get networkpolicy observer -o 'jsonpath={.spec.ingress[0]}{"\n"}'
+{"ports":[{"port":8001,"protocol":"TCP"}]}
+Reach check: a pod in the default namespace runs nc -z -w 3 observer.alexandria-lab.svc.cluster.local 8001
+-> observer's port 8001 from the default namespace: open, as expected
+$ kubectl --context alexandria -n alexandria-lab get deployments
+NAME                 READY   UP-TO-DATE   AVAILABLE   AGE
+librarian            1/1     1            1           2m10s
+nextcloud            1/1     1            1           5m42s
+nextcloud-cron       1/1     1            1           104s
+nextcloud-webhooks   1/1     1            1           104s
+observer             1/1     1            1           2m10s
+watchman             0/0     0            0           2m10s
+```
+
+![Phase 2, drift: the rule for port 8001 has lost its sources, the port is open to the probe pod and watchman has no pod](docs/images/hito3/2-drift.png)
+
+### 11.3 Observation
+
+`terraform plan` reads each object from the cluster, compares it with the code and lists what it would do to make them match. It finds exactly the two changes: watchman's `replicas` went from 1 to 0 and will be set back to 1, and the rule of observer's policy lost its `from` block, which will be added again. It exits with 2, which `-detailed-exitcode` uses for "there are changes to apply", so a script can tell drift apart from no changes (0) and from an error (1).
+
+```console
+$ terraform plan -detailed-exitcode -input=false
+...
+Terraform will perform the following actions:
+
+  # module.compute.kubernetes_deployment_v1.watchman will be updated in-place
+  ~ resource "kubernetes_deployment_v1" "watchman" {
+        id               = "alexandria-lab/watchman"
+        # (1 unchanged attribute hidden)
+
+      ~ spec {
+          ~ replicas                  = "0" -> "1"
+            # (4 unchanged attributes hidden)
+
+            # (3 unchanged blocks hidden)
+        }
+
+        # (1 unchanged block hidden)
+    }
+
+  # module.network.kubernetes_network_policy_v1.apps["observer"] will be updated in-place
+  ~ resource "kubernetes_network_policy_v1" "apps" {
+        id = "alexandria-lab/observer"
+
+      ~ spec {
+            # (1 unchanged attribute hidden)
+
+          ~ ingress {
+              + from {
+                  + pod_selector {
+                      + match_expressions {
+                          + key      = "app.kubernetes.io/name"
+                          + operator = "In"
+                          + values   = [
+                              + "watchman",
+                            ]
+                        }
+                    }
+                }
+
+                # (1 unchanged block hidden)
+            }
+
+            # (5 unchanged blocks hidden)
+        }
+
+        # (1 unchanged block hidden)
+    }
+
+Plan: 0 to add, 2 to change, 0 to destroy.
+...
+-> exit code: 2, as expected
+```
+
+Before this list, the plan also starts with "Note: Objects have changed outside of Terraform" for the four Services (`librarian`, `nextcloud`, `observer` and `watchman`). That is not drift: the cluster returns empty `annotations`, `external_ips` and `load_balancer_source_ranges` where Terraform's state holds nothing, and the plan has no action for them. The `terraform plan` runs of phases 1 and 4, which find no changes, don't show it.
+
+![Phase 3, observation: the plan lists the two changes and exits with 2](docs/images/hito3/3-observation.png)
+
+### 11.4 Reconciliation
+
+`terraform apply` shows the same plan and, once confirmed, changes those two objects and nothing else: watchman soon has a ready pod again, and the rule gets its `from` back. A new `terraform plan` finds no difference (exit code 0), and the probe pod is refused again.
+
+```console
+$ terraform apply
+...
+Plan: 0 to add, 2 to change, 0 to destroy.
+
+Do you want to perform these actions in workspace "lab"?
+  Terraform will perform the actions described above.
+  Only 'yes' will be accepted to approve.
+
+  Enter a value: yes
+
+module.compute.kubernetes_deployment_v1.watchman: Modifying... [id=alexandria-lab/watchman]
+module.compute.kubernetes_deployment_v1.watchman: Still modifying... [id=alexandria-lab/watchman, 00m10s elapsed]
+module.compute.kubernetes_deployment_v1.watchman: Modifications complete after 16s [id=alexandria-lab/watchman]
+module.network.kubernetes_network_policy_v1.apps["observer"]: Modifying... [id=alexandria-lab/observer]
+module.network.kubernetes_network_policy_v1.apps["observer"]: Modifications complete after 0s [id=alexandria-lab/observer]
+
+Apply complete! Resources: 0 added, 2 changed, 0 destroyed.
+...
+$ terraform plan -detailed-exitcode -input=false
+...
+No changes. Your infrastructure matches the configuration.
+...
+-> exit code: 0, as expected
+$ kubectl --context alexandria -n alexandria-lab get deployments
+NAME                 READY   UP-TO-DATE   AVAILABLE   AGE
+librarian            1/1     1            1           5m31s
+nextcloud            1/1     1            1           9m3s
+nextcloud-cron       1/1     1            1           5m5s
+nextcloud-webhooks   1/1     1            1           5m5s
+observer             1/1     1            1           5m31s
+watchman             1/1     1            1           5m31s
+$ kubectl --context alexandria -n alexandria-lab get networkpolicy observer -o 'jsonpath={.spec.ingress[0]}{"\n"}'
+{"from":[{"podSelector":{"matchExpressions":[{"key":"app.kubernetes.io/name","operator":"In","values":["watchman"]}]}}],"ports":[{"port":8001,"protocol":"TCP"}]}
+Reach check: a pod in the default namespace runs nc -z -w 3 observer.alexandria-lab.svc.cluster.local 8001
+-> observer's port 8001 from the default namespace: closed, as expected
+```
+
+![Phase 4, reconciliation: the apply changes the two objects](docs/images/hito3/4-reconciliation-1.png)
+
+![Phase 4, reconciliation: the plan finds no changes again, watchman is ready and port 8001 is closed](docs/images/hito3/4-reconciliation-2.png)
+
+### 11.5 Teardown
+
+`terraform destroy` removes everything the lab's state lists, 50 objects, each one after the objects that depend on it. The Ingress goes before the Services and the network policies it depends on, so the operator takes the lab's proxy and its device off the tailnet, and the two namespaces go last, after the volumes and everything else in them. Afterwards no lab namespace is left, the lab's state is empty, and the only ingress proxy in the `tailscale` namespace is prod's.
+
+Then the script switches to `prod` and asks Terraform to plan a destroy of it. The plan lists the 57 objects of prod, so its summary says "57 to destroy", but nothing is deleted: the guard (10.6) stops the plan with "Instance cannot be destroyed" and exit code 1, and prod's Deployments keep running. The full plan runs to thousands of lines, so the script only shows its summary and the error.
+
+On a public cloud, `terraform destroy` is what stops the bill at the end of a lab session. On this private cloud there is no bill: while the lab exists it takes the Pi's capacity, about 1.2 GiB of memory (10.9), and a device on the tailnet. Destroying it gives them back, and the next lab starts from nothing in about 5 minutes.
+
+```console
+$ terraform destroy
+...
+Plan: 0 to add, 0 to change, 50 to destroy.
+...
+  Enter a value: yes
+...
+module.network.kubernetes_ingress_v1.this: Destroying... [id=alexandria-lab/alexandria]
+...
+module.network.kubernetes_ingress_v1.this: Destruction complete after 4s
+...
+module.network.kubernetes_namespace_v1.this["apps"]: Destruction complete after 6s
+module.network.kubernetes_namespace_v1.this["data"]: Still destroying... [id=alexandria-lab-data, 00m10s elapsed]
+module.network.kubernetes_namespace_v1.this["data"]: Destruction complete after 13s
+
+Destroy complete! Resources: 50 destroyed.
+$ kubectl --context alexandria get namespaces
+NAME              STATUS   AGE
+alexandria        Active   3h34m
+alexandria-data   Active   3h34m
+default           Active   6h59m
+kube-node-lease   Active   6h59m
+kube-public       Active   6h59m
+kube-system       Active   6h59m
+tailscale         Active   133m
+terraform-state   Active   5h22m
+$ terraform state list
+-> objects in the lab's state: 0, as expected
+$ kubectl --context alexandria -n tailscale get statefulsets -L tailscale.com/parent-resource-ns
+NAME                  READY   AGE   PARENT-RESOURCE-NS
+ts-alexandria-m6ttr   1/1     73m   alexandria
+-> ingress proxies of the lab: 0, as expected
+A destroy of prod is refused by its guard, before anything is deleted:
+$ terraform workspace select prod
+Switched to workspace "prod".
+$ terraform plan -destroy -input=false 2>&1 | sed -n '/Plan:/p; /╷/,$p'
+Plan: 0 to add, 0 to change, 57 to destroy.
+╷
+│ Error: Instance cannot be destroyed
+│
+│   on main.tf line 52:
+│   52: resource "terraform_data" "keep_prod" {
+│
+│ Resource terraform_data.keep_prod[0] has lifecycle.prevent_destroy set, but
+│ the plan calls for this resource to be destroyed. To avoid this error and
+│ continue with the plan, either disable lifecycle.prevent_destroy or reduce
+│ the scope of the plan using the -target option.
+╵
+-> exit code: 1, as expected
+-> refused by the guard: yes, as expected
+$ kubectl --context alexandria -n alexandria get deployments
+NAME                 READY   UP-TO-DATE   AVAILABLE   AGE
+librarian            1/1     1            1           143m
+nextcloud            1/1     1            1           150m
+nextcloud-cron       1/1     1            1           147m
+nextcloud-webhooks   1/1     1            1           147m
+observer             1/1     1            1           148m
+ollama               1/1     1            1           148m
+watchman             1/1     1            1           148m
+```
+
+![Phase 5, teardown: the lab is destroyed, and a destroy of prod is refused by the guard while prod keeps running](docs/images/hito3/5-teardown.png)
+
+### 11.6 Running it again
+
+The script needs what an apply of the lab needs (10.12): the cluster, the operator, `terraform/terraform.tfvars` and the `lab` workspace, which must hold nothing when it starts. From the repository's root:
+
+```bash
+terraform/drift-experiment.sh ~/drift-logs
+```
+
+`terraform apply` and `terraform destroy` ask for confirmation as usual, and after each phase the script waits for Enter, so that a screenshot can be taken. Each phase is saved to `<log-folder>/<n>-<phase>.txt`, without colours and with the tailnet's name replaced by `<tailnet>`: the plan of a destroy prints the Ingress's status, which holds the environment's address. Every check prints `as expected`, or what was expected instead, and the script exits with 1 if any result differs. The probe pod uses `busybox:1.38.0` with small requests and limits and no service account token, and is removed when it finishes. A changed policy can take a moment to apply, so the pod tries up to 10 times until it gets the expected result; in the run above, every check got it at the first try. If the script stops halfway, the lab may still exist, and `terraform -chdir=terraform destroy` in the `lab` workspace removes it. The script ends with `prod` as the selected workspace.
