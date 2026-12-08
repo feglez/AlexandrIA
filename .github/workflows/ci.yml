@@ -30,6 +30,7 @@ env:
   UV_VERSION: "0.13.9"
   RUFF_VERSION: "0.17.6"
   HADOLINT_IMAGE: hadolint/hadolint:v2.15.1
+  TERRAFORM_VERSION: "1.17.3"
   # librarian's embedding model (src/librarian/config.py), the key of its cache.
   EMBEDDING_MODEL: sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
 
@@ -67,6 +68,26 @@ jobs:
         run: |
           cp .env.example .env
           docker compose config --quiet
+
+      - name: Install Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          # The plain binary, without the wrapper that captures its output.
+          terraform_wrapper: false
+
+      - name: Check the Terraform formatting (terraform fmt)
+        run: terraform fmt -check -recursive -diff terraform
+
+      # Without the backend, so CI never reaches the cluster. main.tf refuses
+      # the default workspace, so each environment is validated on its own.
+      - name: Validate the Terraform code (terraform validate)
+        run: |
+          terraform -chdir=terraform init -backend=false -input=false
+          for workspace in prod lab; do
+            echo "Workspace $workspace"
+            TF_WORKSPACE=$workspace terraform -chdir=terraform validate
+          done
 
   test:
     name: test (${{ matrix.service }})
