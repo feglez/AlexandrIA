@@ -47,7 +47,7 @@ Commits follow [Conventional Commits 1.0.0](https://www.conventionalcommits.org/
 
 **Types:** `feat`, `fix`, `docs`, `refactor`, `test`, `chore`, `build` (Dockerfiles, `compose.yaml` and build configuration), `ci` (GitHub Actions workflows).
 
-**Scopes:** `watchman`, `librarian`, `observer`, `nextcloud`, `docs`, `ci`.
+**Scopes:** `watchman`, `librarian`, `observer`, `nextcloud`, `infra` (the Terraform code in `terraform/`), `docs`, `ci`.
 
 Examples:
 
@@ -57,6 +57,7 @@ fix(librarian): skip empty chunks when indexing scanned PDFs
 docs: add NIST SP 500-292 actor mapping
 chore: add pull request template
 build(librarian): bake the embedding model into the image
+feat(infra): run PostgreSQL and Redis on the cluster
 ci: build the arm64 images on a native runner
 ```
 
@@ -70,7 +71,7 @@ ci: build the arm64 images on a native runner
 
 ## Local development
 
-**Tools:** Docker with Docker Compose, and [uv](https://docs.astral.sh/uv/) for the Python projects. The lock files were made with uv 0.13.9, the version used to build the images; after adding or updating a dependency, relock with that version so that `uv sync --locked` keeps working in the Dockerfiles.
+**Tools:** Docker with Docker Compose, and [uv](https://docs.astral.sh/uv/) for the Python projects. The lock files were made with uv 0.13.9, the version used to build the images; after adding or updating a dependency, relock with that version so that `uv sync --locked` keeps working in the Dockerfiles. For the infrastructure in `terraform/`: Terraform 1.17.3 and kubectl.
 
 **Layout:** each service under `services/` is an independent uv project with its own `pyproject.toml`, `uv.lock`, Dockerfile and tests. Some modules are copies in the three services (`config.py`, `problems.py`, `auth.py`, `resources.py`, `db/` and the tests' `conftest.py`), so a fix in one of them must be applied to the three. A service may add its own settings and clients to them (watchman has the WebDAV, quota and event clients); only the shared part is the same everywhere.
 
@@ -84,7 +85,15 @@ uvx ruff@0.17.6 format --check services
 for svc in watchman librarian observer; do
   docker run --rm -i hadolint/hadolint:v2.15.1 < services/$svc/Dockerfile
 done
+terraform fmt -check -recursive terraform
+terraform -chdir=terraform init -backend=false
+TF_WORKSPACE=prod terraform -chdir=terraform validate
+TF_WORKSPACE=lab terraform -chdir=terraform validate
 ```
+
+`init -backend=false` and `validate` need no access to the cluster. Each environment is validated on its own because the code refuses Terraform's `default` workspace.
+
+**Infrastructure.** `plan` and `apply` need the cluster: the kubeconfig and `terraform/terraform.tfvars`, which are never committed. [README section 10](README.md#10-infrastructure-as-code) describes the cluster, the environments and how a change is tried on the `lab` environment before `prod`.
 
 **Tests.** Unit tests need nothing else. Integration tests need PostgreSQL with pgvector and Redis, and the ones in the compose stack are not reachable from the host, so start two throwaway containers on other ports (PostgreSQL needs a few seconds before it accepts connections):
 
