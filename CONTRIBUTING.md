@@ -30,6 +30,7 @@ The project follows a **trunk-based workflow with short-lived feature branches**
 - PRs are merged with **squash merge**, so each PR becomes one Conventional Commit on `main`.
 - A PR must reference the user story it implements (`Closes #<n>`).
 - The CI workflow must be green before merging. Its `ci-ok` job fails unless every other job passed (see [README section 9](README.md#9-continuous-integration)).
+- A merge to `main` is audited. CI runs again on `main` and, when it passes, the CD workflow runs `terraform plan -detailed-exitcode` on prod and fails if the cluster differs from the code of the merged commit (see [README section 12](README.md#12-continuous-deployment)). A change to the Terraform code is therefore applied to prod right after its merge.
 
 Repository settings (*Settings → Rules → Rulesets* for `main`): require a pull request before merging, require the `ci-ok` status check to pass, block force pushes, and allow only squash merges.
 
