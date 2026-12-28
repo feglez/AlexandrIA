@@ -1280,7 +1280,7 @@ Let's Encrypt issues at most 5 identical certificates a week, which a lab applie
 | `/api/v1/search`, `/api/v1/questions`, `/api/v1/documents`, `/api/v1/reindex` | `librarian`, 8000 |
 | `/api/v1/usage`, `/api/v1/quotas`, `/api/v1/reports` | `observer`, 8000 |
 
-The internal port 8001 has no path: a request for `/internal/...` goes to Nextcloud, which answers 404, and the network policies refuse the proxies on port 8001 anyway (10.7). Funnel, which would open the address to the Internet (section 4.5), is not turned on: the Ingress has no `tailscale.com/funnel` annotation.
+The internal port 8001 has no path: a request for `/internal/...` goes to Nextcloud, which answers 404, and the network policies refuse the proxies on port 8001 anyway (10.7). Funnel, which would open the address to the Internet (section 4.5), is off: the Ingress has no `tailscale.com/funnel` annotation. The variable `funnel` (10.11) adds it to prod's Ingress: `terraform apply -var funnel=true` opens the address, and an apply without it closes it again. The lab is never opened.
 
 **Nextcloud behind the proxy.** The proxy terminates TLS and passes the requests to Nextcloud over plain HTTP. Settings of the Nextcloud image, read on every request, make Nextcloud trust the proxy and write HTTPS links: `TRUSTED_PROXIES=10.42.0.0/16` (the pod range, where the proxies are) and `OVERWRITEPROTOCOL=https`. `OVERWRITECLIURL=https://<name>.<tailnet>.ts.net` is the address that Nextcloud's command line uses in its links. The address is already one of Nextcloud's trusted domains (10.8).
 
@@ -1299,6 +1299,7 @@ Destroying the lab deletes its Ingress first: the operator removes the lab's pro
 | `tailnet_domain` | string, sensitive | none, set in `terraform.tfvars` | The tailnet's MagicDNS suffix, `<name>.ts.net`, part of the environment's address |
 | `secrets` | object of 14 strings, sensitive | none, set in `terraform.tfvars` | The passwords and tokens, the same values as in `.env.example` (10.5) |
 | `image_tag` | string | `sha-ae01dcd` | Tag of the watchman, librarian and observer images (9.3) |
+| `funnel` | bool | `false` | Whether Tailscale Funnel opens prod's address to the Internet (10.10) |
 | `nextcloud_admin_user` | string | `admin` | Name of Nextcloud's administrator, created at the installation |
 | `library_collections` | string | `Manuals,Invoices,Contracts,Medical,School,Taxes` | Top-level folders of the library that accept submissions |
 | `monthly_cost_eur` | string | `5.40` | Running cost of the platform a month, which observer's report splits among the members |

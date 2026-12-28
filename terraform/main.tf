@@ -12,6 +12,8 @@ locals {
       hostname = "alexandria"
       # Certificate from Let's Encrypt's production environment.
       lets_encrypt_staging = false
+      # Off unless the variable turns it on.
+      funnel = var.funnel
       # Runs Ollama and downloads its model.
       llm = true
       # Adds the guard below.
@@ -29,6 +31,8 @@ locals {
       # Applied and destroyed often: its certificates come from Let's
       # Encrypt's staging environment, which browsers don't trust.
       lets_encrypt_staging = true
+      # Never open to the Internet.
+      funnel = false
       # Without the language model the questions fail, as in CI.
       llm     = false
       protect = false
@@ -71,6 +75,7 @@ module "network" {
   # The ingress.
   hostname             = local.env.hostname
   lets_encrypt_staging = local.env.lets_encrypt_staging
+  funnel               = local.env.funnel
   public_services      = module.compute.public_services
 }
 
