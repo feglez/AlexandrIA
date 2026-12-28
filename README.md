@@ -19,6 +19,8 @@
 9. [Continuous integration](#9-continuous-integration)
 10. [Infrastructure as code](#10-infrastructure-as-code)
 11. [Reconciler pattern: a drift experiment](#11-reconciler-pattern-a-drift-experiment)
+12. [Continuous deployment](#12-continuous-deployment)
+13. [Security: secrets and least privilege](#13-security-secrets-and-least-privilege)
 
 ---
 
@@ -679,7 +681,7 @@ Only months that are over (UTC) have a report: the current month or a later one 
 - **Branching:** trunk-based with short-lived feature branches (`feat/...`, `fix/...`, `docs/...`, `build/...`, `ci/...`), squash-merged into a protected `main` through pull requests. Details in [CONTRIBUTING.md](CONTRIBUTING.md).
 - **Commits:** [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`, `build:` for images and compose, `ci:` for the workflow), with the service or area as scope (`feat(watchman): ...`, `feat(infra): ...` for the Terraform code).
 - **Merging:** a pull request can only be merged once the `ci-ok` check of the CI workflow is green (section 9). [PR #24](https://github.com/feglez/AlexandrIA/pull/24) shows it: its lint job failed, the merge button stayed disabled, and it was closed without merging.
-- **Infrastructure changes:** the Terraform code of section 10 changes through pull requests too, and CI checks its format and validates it (9.2). Each change is applied first to the `lab` environment from its branch and checked there: `check-paths.sh`, the change's own checks, and `terraform plan -detailed-exitcode`, which exits with 0 when the cluster matches the code. Then the lab is destroyed. `prod` is applied only from `main`, after the merge (10.6). A change made to the cluster by hand shows up in the next `terraform plan`, and `terraform apply` undoes it (section 11).
+- **Infrastructure changes:** the Terraform code of section 10 changes through pull requests too, and CI checks its format and validates it (9.2). Each change is applied first to the `lab` environment from its branch and checked there: `check-paths.sh`, the change's own checks, and `terraform plan -detailed-exitcode`, which exits with 0 when the cluster matches the code. Then the lab is destroyed. `prod` is applied only from `main`, after the merge (10.6). A change made to the cluster by hand shows up in the next `terraform plan`, and `terraform apply` undoes it (section 11). After every merge, once CI has passed on `main`, a second workflow runs that plan on prod and fails if the cluster differs from the code (section 12).
 - **User stories:** GitHub Issues created from the [user story template](.github/ISSUE_TEMPLATE/user_story.md), labelled `user-story`, with acceptance criteria and a task checklist, and assigned to a milestone per Hito. The initial backlog is in [`docs/backlog/`](docs/backlog).
 - **Pull requests:** [PR template](.github/PULL_REQUEST_TEMPLATE.md) linking the user story it closes.
 
@@ -875,7 +877,7 @@ watchman and observer add about 76 MB of virtualenv to the base image. In librar
 | Push of a tag `v*` | The same, and the images also get the version tags |
 | Manual run (`workflow_dispatch`) | The same as a pull request |
 
-A new push to a pull request cancels the run that was in progress for it. Runs on `main` and on tags are never cancelled, so every commit on `main` gets its images.
+A new push to a pull request cancels the run that was in progress for it. Runs on `main` and on tags are never cancelled, so every commit on `main` gets its images. A run for a push to `main` that passes starts the CD workflow (section 12).
 
 ### 9.2 Jobs
 
@@ -1435,7 +1437,7 @@ terraform -chdir=terraform/deployer apply
 
 ### 10.13 The deployment account
 
-GitHub Actions gets an account of its own on the cluster, the ServiceAccount `deployer`, so the cluster's admin key stays out of GitHub. The account is for two things on prod: the drift audit, `terraform plan`, and the deployment of new images, `terraform apply` with another `image_tag` (10.8). [`terraform/deployer`](terraform/deployer) declares it with nine objects: the ServiceAccount, a Role and a RoleBinding in each of three namespaces, and a ClusterRole with its binding.
+GitHub Actions gets an account of its own on the cluster, the ServiceAccount `deployer`, so the cluster's admin key stays out of GitHub. The CD workflow (section 12) runs as this account. The account is for two things on prod: the drift audit, `terraform plan`, and the deployment of new images, `terraform apply` with another `image_tag` (10.8). [`terraform/deployer`](terraform/deployer) declares it with nine objects: the ServiceAccount, a Role and a RoleBinding in each of three namespaces, and a ClusterRole with its binding.
 
 | Where | It can read | It can change |
 |---|---|---|
@@ -1736,3 +1738,149 @@ terraform/drift-experiment.sh ~/drift-logs
 ```
 
 `terraform apply` and `terraform destroy` ask for confirmation as usual, and after each phase the script waits for Enter, so that a screenshot can be taken. Each phase is saved to `<log-folder>/<n>-<phase>.txt`, without colours and with the tailnet's name replaced by `<tailnet>`: the plan of a destroy prints the Ingress's status, which holds the environment's address. Every check prints `as expected`, or what was expected instead, and the script exits with 1 if any result differs. The probe pod uses `busybox:1.38.0` with small requests and limits and no service account token, and is removed when it finishes. A changed policy can take a moment to apply, so the pod tries up to 10 times until it gets the expected result; in the run above, every check got it at the first try. If the script stops halfway, the lab may still exist, and `terraform -chdir=terraform destroy` in the `lab` workspace removes it. The script ends with `prod` as the selected workspace.
+
+---
+
+## 12. Continuous deployment
+
+[`.github/workflows/cd.yml`](.github/workflows/cd.yml) is a second GitHub Actions workflow, which starts by itself when CI has passed on `main`. It reaches the cluster on the Raspberry Pi as the deployment account (10.13) and audits prod for drift: `terraform plan -detailed-exitcode` compares the cluster with the code of the commit that CI tested, and the run fails if anything differs. The audit changes nothing in the cluster. Its runs are listed in the [Actions tab](https://github.com/feglez/AlexandrIA/actions/workflows/cd.yml).
+
+### 12.1 Trigger
+
+The workflow has one trigger, `workflow_run`: it starts when a run of the CI workflow (section 9) on the branch `main` completes. It has no manual trigger and no schedule. GitHub always runs the copy of `cd.yml` that is on `main`, whatever the CI run tested, so a branch or a pull request can't change what runs here.
+
+| CI run | What the CD workflow does |
+|---|---|
+| A push to `main`, which is what a merged pull request is, and CI passed | The audit |
+| The same, and CI failed or was cancelled | Nothing: `trigger` is skipped, and `audit` with it |
+| A pull request | Nothing. Its CI run belongs to the pull request's branch, so the workflow doesn't start. If it comes from a fork whose branch is also called `main`, the workflow starts and `trigger` is skipped (13.4) |
+| A tag `v*` | Nothing: the branch of that CI run is the tag's name, so the workflow doesn't start |
+| A manual CI run on `main` | Nothing: `trigger` is skipped, because no push started the CI run |
+
+Only one run works on prod at a time (`concurrency`, with the group `cd-prod`). A run that arrives meanwhile waits for the one in progress, and GitHub keeps only the newest run waiting.
+
+### 12.2 Jobs
+
+| Job | What it does |
+|---|---|
+| `trigger` | Decides whether the run goes on. It has no environment, no secrets and no permissions. It only runs if the CI run succeeded and a push to `main` in this repository started it. Then it compares the commit that CI tested with the head of `main` (`git ls-remote`): if `main` has moved on, the run stops here, because the newer commit gets a run of its own |
+| `audit` | Runs in the `prod` environment, after `trigger`. It checks out the commit that CI tested, reaches the cluster (12.3), reads the image tag that prod runs and runs the plan (12.4) |
+
+Both jobs run on `ubuntu-26.04` runners. As in CI, every action is pinned to the commit of a release, and Terraform is the same 1.17.3.
+
+### 12.3 Reaching the cluster
+
+The cluster's API is not on the Internet: it is reached over Tailscale, like the platform (10.1). The job runs on one of GitHub's own runners, which joins the tailnet while the job lasts. The other option was a self-hosted runner on the Pi, and it was discarded: it would be a process that stays inside the home network and runs whatever a workflow tells it to, and [GitHub's security guide](https://docs.github.com/en/actions/reference/security/secure-use) says that self-hosted runners should almost never be used for public repositories, because anyone can open a pull request against the repository and compromise the runner.
+
+The steps are a local composite action, [`.github/actions/prod-cluster/action.yml`](.github/actions/prod-cluster/action.yml), which gets the secrets of 13.2 as inputs:
+
+1. **Join the tailnet.** [Tailscale's GitHub Action](https://github.com/tailscale/github-action) (4.4.0) installs the Tailscale client (1.106.6, compared with its checksum) and logs the runner in as a temporary device with the tag `tag:ci`. The tailnet's rules let that tag open one port, the cluster's API on the Pi. It can't open the platform's address, and nothing can connect to the runner. It logs in with workload identity federation: GitHub signs an identity token (OIDC) for the job, which is why the job has the permission `id-token: write`, and Tailscale's credential accepts only the token of a job of this repository's `prod` environment. So no Tailscale key is stored anywhere. When the job ends, the action logs the device out and it leaves the tailnet.
+2. **Write the kubeconfig** in `~/.kube/config`, with a context named `alexandria`, which is where Terraform's backend and provider look for it (10.4). It is built from three secrets: the address of the API on the tailnet, the cluster's CA certificate and the account's token. The API is reached by its address, so the runner keeps its own DNS (`--accept-dns=false`).
+3. **Wait for the API.** Joining the tailnet returns before the Pi can be reached, so `kubectl version` is tried every 5 seconds, for up to 3 minutes.
+4. **Install Terraform.**
+5. **Read the platform's passwords** from the cluster's Secrets (13.2).
+6. **`terraform init`**, with `TF_WORKSPACE=prod`, which picks prod's state without `terraform workspace select`, and with `-lockfile=readonly`, so the provider has to match the checksums of the committed lock file.
+
+### 12.4 The drift audit
+
+The audit is the plan of section 11, run by a workflow: the desired state is the Terraform code of the commit that CI tested, and the observed state is prod.
+
+```bash
+terraform -chdir=terraform plan -detailed-exitcode -input=false -no-color -lock-timeout=5m -var "image_tag=$RUNNING_TAG"
+```
+
+| Exit code | Meaning | The job |
+|---|---|---|
+| 0 | Prod matches the code | Passes, and its summary says so |
+| 2 | Something differs | Fails. The log and the job's summary list the objects that differ, one line each, such as `module.compute.kubernetes_deployment_v1.observer will be updated in-place` |
+| 1 | Terraform could not finish the plan | Fails, with Terraform's error messages in the log |
+
+On drift the workflow stops. It never runs `terraform apply`: a difference means that someone has to look. From the laptop, `terraform plan` shows the whole difference, and then either `terraform apply` puts prod back as the code says (section 11) or the code is changed.
+
+**The image tag.** `image_tag` is a variable (10.11), so the plan needs a value for it. The audit uses the tag that prod runs, which it reads from watchman's Deployment with `kubectl`. The plan then checks that the three services and the `bootstrap` Job all run that tag, and compares everything else with the code.
+
+**The lock.** The plan takes the lock of prod's state (10.4) and waits up to 5 minutes for it, so an apply from the laptop that is in progress finishes first.
+
+**A merged change to the Terraform code** is not applied by this workflow: prod is applied from the laptop after the merge (10.6). Until then the code is ahead of the cluster, and the audit reports that as drift too. After the apply, "Re-run failed jobs" on the run makes the audit pass.
+
+**What the audit doesn't see:**
+
+- A change to one of the four passwords that are in a single Secret: PostgreSQL's administrator password and the three demo accounts'. The audit reads the passwords from the cluster (13.2), so it compares those Secrets with themselves. Each of the other ten values is in at least two Secrets, and a change by hand to one of them shows up as a difference with the other. A plan from the laptop, with `terraform.tfvars`, compares all 14.
+- Objects that Terraform doesn't manage, such as a pod started by hand: Terraform only reads what its state lists.
+- The other two roots. The operator's root (10.10) and the account's own root (10.13) are out of the account's reach, and are planned from the laptop.
+
+---
+
+## 13. Security: secrets and least privilege
+
+### 13.1 Shared responsibility
+
+In a public cloud the provider answers for the security of the cloud itself (the buildings, the hardware, the network, the virtualization) and the customer for what they run in it and how they configure it. AlexandrIA is a private cloud and I am its provider (section 3), so both halves are mine, from the hardware up. Two outside services take part in the workflow of section 12, and each answers for its own part:
+
+| Layer | Who answers for it |
+|---|---|
+| The Raspberry Pi, its disk, its power and the home Internet line; the operating system and K3s | The operator, outside this repository (10.1) |
+| What runs on the cluster: the namespaces and their Pod Security level, the network policies, the quotas, the Secrets and the deployment account's permissions | The operator, with the Terraform code of section 10 |
+| The services' code and their images | The operator, with the checks of CI (section 9) |
+| GitHub: the repository, the runners where CI and CD run, the environment's secrets, the identity tokens it signs and the image registry | GitHub. How they are set up is the operator's part: the ruleset of `main`, the `prod` environment and its rule, and the permissions of each workflow |
+| Tailscale: the coordination of the tailnet (its devices, keys and rules) and the check of GitHub's identity token | Tailscale. How they are set up is the operator's part: which tag may reach what, and what the credential accepts |
+
+The rest of this section is the operator's part of that workflow: where its secrets are, what each credential may do, who can start it, and what its logs show.
+
+### 13.2 GitHub Secrets
+
+Everything that the CD workflow is given is a secret of the `prod` environment at GitHub. Only a job that names that environment can read them, and the environment only admits the branch `main`. There are six:
+
+| Secret | What it is |
+|---|---|
+| `TS_OAUTH_CLIENT_ID` | The client ID of the federated credential at Tailscale. It is no secret by itself: stored as one, the log masks it |
+| `TS_AUDIENCE` | The audience of that credential. The same applies |
+| `K8S_SERVER` | The address of the cluster's API on the tailnet |
+| `K8S_CA_DATA` | The cluster's CA certificate, which is public |
+| `K8S_TOKEN` | A token of the deployment account (10.13) |
+| `TAILNET_DOMAIN` | The tailnet's MagicDNS suffix, which Terraform needs as `tailnet_domain` (10.5) |
+
+Only `K8S_TOKEN` is a credential, and it only works from inside the tailnet. It is made by hand with `kubectl create token`, lasts 60 days and is replaced by hand. There is no SSH key, the cluster's admin key never leaves the laptop, and Tailscale needs no key (12.3). The repository holds none of these values: the scans of 10.5 find nothing.
+
+**The platform's own passwords are not among them.** Terraform needs the 14 values of `secrets` (10.5) for a plan. Instead of keeping a copy at GitHub, the workflow reads them at each run from the cluster's Secrets, which the account may read (10.13): `kubectl` gets the Secrets `postgres` and `redis` of `alexandria-data` and `nextcloud` and `watchman` of `alexandria`, `jq` builds the object from them, every value is registered as a mask (13.5), and the later steps get the object as the environment variable `TF_VAR_secrets`. So there is no second copy to keep in step with the cluster and no lasting copy at GitHub, and taking the account's token away also takes away GitHub's way to the passwords. The runner still sees them during the run, as it would if they were GitHub secrets. The price is that the audit can't see a change to four of them (12.4).
+
+### 13.3 Least privilege
+
+Each credential on the way to the cluster may do only what the workflow needs:
+
+| Where | What the job may do |
+|---|---|
+| At GitHub | The workflow's token has no permissions unless a job asks for them. `audit` asks for `contents: read`, for the checkout, and `id-token: write`, for the identity token that Tailscale checks. `trigger` asks for none |
+| On the tailnet | The runner is a temporary device with the tag `tag:ci`: it may open the cluster's API port and nothing else, and it is gone when the job ends (12.3) |
+| On the cluster | The ServiceAccount `deployer` may read what Terraform manages in prod's two namespaces, write prod's state and take its lock, patch the Deployments of the three services, and delete and create the `bootstrap` Job (10.13). The audit uses the reads and the lock |
+
+Issue #16 asks for an account restricted to the application namespaces. This one has two additions, each for a reason (10.13): the namespace of Terraform's state, where the plan reads the state and takes the lock, and two reads outside any namespace, the list of resource definitions and prod's ProxyClass.
+
+**What the account sees.** Every password of the platform: they are in the states it can list and in the Secrets it reads, and GitHub's runner sees them at each run. These permissions limit what the account can change. They don't keep the passwords from it.
+
+**What it can't reach.** The operator's OAuth client and the Tailscale identities of the proxies, which are in the `tailscale` namespace; the cluster's admin key; the Pi itself; its own permissions; and the Ingress and the Services, which it can only read.
+
+**What a stolen token is worth.** From the Internet, nothing: the API only answers inside the tailnet, and the way in that GitHub has is only for a job of this repository's `prod` environment. With another way into the tailnet, whoever held the token could patch the three Deployments or create a Job, and so run their own code in `alexandria`, with the platform's passwords within reach. That code would run without privileges (Pod Security's baseline level, 10.6), inside the namespace's quota (10.9) and its network policies (10.7). It couldn't reach the Pi, the tailnet's settings or the account's own permissions.
+
+### 13.4 Pull requests from forks
+
+A pull request from a fork can't get a job with access to the cluster:
+
+- GitHub gives the workflows of a fork's pull request no secrets and no identity token. CI needs neither.
+- The CD workflow never runs a pull request's copy of itself: a `workflow_run` workflow always runs the copy of `cd.yml` on `main` (12.1).
+- The secrets belong to the `prod` environment, so only a job that names it reads them, and Tailscale's credential only accepts that environment's identity token.
+- For the environment's rule, a `workflow_run` job always counts as `main`, whatever started the CI run. So `trigger` checks the CI run itself before any job names the environment: it succeeded, and a push to `main` in this repository started it. `trigger` holds no secret.
+- There is no self-hosted runner (12.3), so no code of a pull request ever runs on the Pi or in the home network.
+
+### 13.5 Public logs
+
+The repository is public, and so are the logs of its workflows. The CD workflow handles names and values that have to stay out of them: the tailnet's name, the Pi's address on it, the account's token and the platform's passwords.
+
+- **Terraform's output never goes to the log.** Each command writes to a file on the runner, which is deleted afterwards. The log gets the lines that hold no values: the plan's summary line, the address of each object that differs and, when Terraform fails, its error messages. A lock error names the user and the machine that hold the lock, and that line is left out. No plan file is saved and nothing is uploaded as an artifact.
+- **The values reach Terraform through environment variables** (`TF_VAR_...`), never through a file of variables, so an error message has no file line to quote. `secrets` and `tailnet_domain` are sensitive variables, which Terraform hides in a plan (10.5).
+- **Masks.** GitHub replaces the value of a secret with `***` wherever it appears in a log, and the six secrets are masked that way. The steps register more values as masks before anything could print them: the API's address without its scheme and its host alone, which is how a connection error prints it, each of the platform's 14 values, and the object that holds them.
+- **The step that reads the passwords prints none of them.** `kubectl`'s output goes straight into `jq`, no value is ever on a command line, `jq`'s error messages are discarded because they can quote its input, and a failure prints a fixed message. When the cluster refuses a request, `kubectl`'s own error is printed too: it names the Secret and holds nothing of its content.
+- **Tailscale's action runs with `log-mode: quiet`,** because its usual output names the tailnet and its devices. No step pings a device or asks for Tailscale's status.
+- **Never in any step:** `terraform show`, `terraform output`, `terraform state`, `tailscale status`, `tailscale ping`, `set -x`, `TF_LOG`, or a `kubectl get secret` whose output could reach the log.
+
+A mask only hides the exact value, and no part or other form of it, which is why the steps avoid printing in the first place. If something got through anyway, the run's logs can be deleted from its page ("Delete all logs"), and a secret that was shown is replaced.
