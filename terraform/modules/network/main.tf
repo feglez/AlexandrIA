@@ -28,6 +28,10 @@ resource "kubernetes_namespace_v1" "this" {
     name = each.value
     labels = {
       "app.kubernetes.io/part-of" = "alexandria"
+      # The API server refuses pods that ask for more than the baseline level
+      # of the Pod Security Standards allows: privileged containers, the
+      # node's network or processes, folders of the node.
+      "pod-security.kubernetes.io/enforce" = "baseline"
     }
   }
 
@@ -444,12 +448,16 @@ resource "kubernetes_ingress_v1" "this" {
       "app.kubernetes.io/part-of" = "alexandria"
       "tailscale.com/proxy-class" = kubernetes_manifest.proxy_class.manifest.metadata.name
     }
+    # Written only while Funnel is on. The proxy then answers the Internet
+    # too, on the same address.
+    annotations = { for key, value in { "tailscale.com/funnel" = "true" } : key => value if var.funnel }
   }
 
   spec {
     ingress_class_name = "tailscale"
 
-    # HTTPS only, on port 443, for the devices of the tailnet.
+    # HTTPS only, on port 443, for the devices of the tailnet (and for the
+    # Internet while Funnel is on).
     tls {
       hosts = [var.hostname]
     }

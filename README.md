@@ -959,6 +959,7 @@ terraform/
 ├── terraform.tfvars.example  placeholders for terraform.tfvars, which is never committed
 ├── .terraform.lock.hcl       provider versions and checksums
 ├── check-paths.sh            checks the network policies from inside the cluster (10.7)
+├── rollout-check.sh          counts the requests that fail while a new image rolls out (10.8)
 ├── drift-experiment.sh       the drift experiment of section 11
 ├── modules/
 │   ├── network/              namespaces, LimitRanges, ResourceQuotas, NetworkPolicies, the ProxyClass and the Ingress
@@ -1092,7 +1093,9 @@ The same code is applied to two environments, one Terraform workspace each, with
 
 `main.tf` holds a map with what differs between them and picks the entry of the current workspace (`terraform.workspace`). Any other workspace, Terraform's `default` included, fails with "Invalid index", so nothing is ever applied outside these two pairs of namespaces.
 
-Each namespace has a LimitRange, which gives small requests and limits to any container without its own and caps the largest one, and a ResourceQuota. The requests allowed by all the quotas together fit in what the node can schedule, and the lab's quotas are smaller than prod's.
+Each namespace has a LimitRange, which gives small requests and limits to any container without its own and caps the largest one, and a ResourceQuota. The requests allowed by all the quotas together fit in what the node can schedule, and the lab's quotas are smaller than prod's (10.9).
+
+Each namespace also has the label `pod-security.kubernetes.io/enforce=baseline`. With it, the API server refuses a pod that asks for more than the baseline level of the [Pod Security Standards](https://kubernetes.io/docs/concepts/security/pod-security-standards/) allows, such as a privileged container, the node's network or a folder of the node. Every pod of the platform passes it, and so do the probe pods of `check-paths.sh`.
 
 Every change is applied to the lab first, from its pull request's branch, and checked there (`check-paths.sh` and the change's own checks) before the lab is destroyed. Prod is applied only from `main`, after the merge:
 
@@ -1193,7 +1196,7 @@ Every container of the local environment (7.2) runs on the cluster, with the sam
 | `nextcloud` | Deployment | `nextcloud:35.0.3-apache` | `nextcloud-html` (5 GiB), with `nextcloud-data` (50 GiB) mounted at its `data` folder | Recreate |
 | `nextcloud-cron`, `nextcloud-webhooks` | Deployment | `nextcloud:35.0.3-apache` | Nextcloud's two | Rolling update |
 | `bootstrap` | Job | watchman's image | none | Runs once, when it is created |
-| `watchman`, `librarian`, `observer` | Deployment | `ghcr.io/feglez/alexandria-<service>:<image_tag>` | a small `/tmp` (emptyDir) | Rolling update |
+| `watchman`, `librarian`, `observer` | Deployment | `ghcr.io/feglez/alexandria-<service>:<image_tag>` | a small `/tmp` (emptyDir) | Rolling update, one service at a time and without downtime (below) |
 | `ollama` (prod) | Deployment | `ollama/ollama:0.40.16` | `ollama-models` (10 GiB) | Recreate |
 | `ollama-pull` (prod) | Job | `ollama/ollama:0.40.16` | none | Runs once, when it is created |
 
@@ -1212,12 +1215,30 @@ Every pod runs without a service account token and without the Services' environ
 3. PostgreSQL and Redis;
 4. Nextcloud, which installs itself (several minutes on the Pi);
 5. the `bootstrap` Job and, in prod, Ollama and the Job that downloads its model;
-6. watchman, librarian and observer;
+6. librarian, then observer, then watchman;
 7. Nextcloud's cron and its webhook worker, after watchman, because Nextcloud never sends a failed webhook call again;
 8. the network policies of each namespace (10.7);
 9. the Ingress, which Terraform counts as created once its proxy is on the tailnet (10.10).
 
 The ProxyClass waits for nothing: it only takes effect when the Ingress names it.
+
+**Rolling out a new image.** A new `image_tag` replaces the `bootstrap` Job, whose template can't change in place, so it checks the folders, the share and the webhook again with the new image. The services then change one at a time, in the order of the list above, so librarian and observer are updated before watchman, whose events they consume. For each one:
+
+- The strategy is written out, `RollingUpdate` with `maxSurge: 1` and `maxUnavailable: 0`: the new pod starts next to the old one, and the old one is only stopped once the new one is ready.
+- A pod is ready when its readiness probe, `GET /healthz` on port 8000 every 10 seconds, gets an answer. The service opens that port after its database migrations and, in librarian, after loading the embedding model, so a ready pod can serve. Two versions run side by side for a moment: the migrations take a lock in PostgreSQL, and the background workers of both pods share their work through PostgreSQL and Redis.
+- The old pod keeps serving for 5 seconds before it gets the signal to stop (a `preStop` hook, `sleep 5`). The services stop accepting connections as soon as they get the signal, while the rest of the cluster may still be sending requests to the pod's address.
+- After the signal, the pod finishes the requests it has in hand. watchman's grace period is 75 seconds, since it waits up to 60 for Nextcloud to store a file. librarian and observer keep Kubernetes' default of 30 seconds. A request that takes longer than that is cut.
+
+[`terraform/rollout-check.sh`](terraform/rollout-check.sh) counts the requests that fail meanwhile: until it is stopped, it asks each service for something through the environment's address, about five times a second, with a new connection each time. On the lab, during `terraform apply -var image_tag=sha-bfdfd8a`:
+
+```console
+$ terraform/rollout-check.sh alexandria-lab
+23:55:11  started
+23:58:18  stopped
+watchman      781 requests     0 failed
+librarian     785 requests     0 failed
+observer      790 requests     0 failed
+```
 
 **After each apply.** `check-paths.sh` (10.7) proves the network paths, and `terraform plan -detailed-exitcode` exits with 0 when the cluster matches the code. From the laptop, `kubectl port-forward` reaches a Service without crossing the network policies:
 
@@ -1248,13 +1269,24 @@ Each namespace's ResourceQuota caps what its pods may reserve together:
 
 | Namespace | CPU requests | Memory requests | CPU limits | Memory limits |
 |---|---|---|---|---|
-| `alexandria` | 1 | 2304Mi | 8 | 9Gi |
+| `alexandria` | 1100m | 2240Mi | 8 | 9Gi |
 | `alexandria-data` | 200m | 256Mi | 2 | 1Gi |
-| `alexandria-lab` | 600m | 1280Mi | 5 | 5Gi |
+| `alexandria-lab` | 800m | 1600Mi | 6 | 6Gi |
 | `alexandria-lab-data` | 200m | 256Mi | 2 | 1Gi |
 | `tailscale` (the operator and the proxies of both environments) | 200m | 256Mi | 2 | 1Gi |
 
-Together the quotas let the pods reserve at most 2.2 CPUs and about 4.3 GiB, within what the node can schedule (10.1), so prod and the lab always fit side by side. The limits add up to more: the containers rarely reach them all at once, and the memory limit around all the pods protects the Pi if they do. Prod's apps quota leaves room for a second librarian pod while a new image rolls out, and the Jobs count only while they run. The LimitRange of each namespace gives a container without its own values (the probe pods of `check-paths.sh`) requests of 10m and 16Mi and limits of 100m and 64Mi, and caps the largest container at 2 CPUs and 3Gi in the apps namespace, 1 CPU and 1Gi in the data namespace, and 500m and 256Mi in `tailscale`.
+Together the quotas let the pods reserve at most 2.5 CPUs and 4.5 GiB, within what the node can schedule (10.1), so prod and the lab always fit side by side. The limits add up to more: the containers rarely reach them all at once, and the memory limit around all the pods protects the Pi if they do. The Jobs count only while they run.
+
+The apps quotas also have room for a rolling update (10.8). The services change one at a time, so a rollout adds a second librarian (200m and 512Mi) and, for a few seconds, observer's new pod (50m and 96Mi) next to it: a pod that is stopping counts until it is gone, and librarian's old pod can still be stopping when observer's turn comes.
+
+| Apps namespace | At rest | Most during a rollout | Quota (requests) |
+|---|---|---|---|
+| `alexandria` | 770m, 1568Mi | 1020m, 2176Mi | 1100m, 2240Mi |
+| `alexandria-lab` | 520m, 1056Mi | 770m, 1664Mi | 800m, 1600Mi |
+
+Prod's rollout never waits for the quota. The lab's can, because the node has no more memory to promise: in the trial of 10.8, the quota refused observer's new pod until librarian's old one was gone, and Kubernetes created it a few seconds later. The old observer pod kept serving meanwhile, so the refusal delays the rollout and fails no request.
+
+The LimitRange of each namespace gives a container without its own values (the probe pods of `check-paths.sh`) requests of 10m and 16Mi and limits of 100m and 64Mi, and caps the largest container at 2 CPUs and 3Gi in the apps namespace, 1 CPU and 1Gi in the data namespace, and 500m and 256Mi in `tailscale`.
 
 Measured with `kubectl top pods` on the lab after a submission, a search and a move: about 1.2 GiB of memory in all, half of it in librarian, which keeps the embedding model in memory. Prod uses about the same when idle, with Ollama running and no model loaded. While it answers a question, Ollama grows to about 1.2 GiB and uses up to its 2 CPUs, and the first answer after a start, which loads the model, took about a minute. The operator and each proxy use a few tens of MiB.
 
@@ -1280,7 +1312,7 @@ Let's Encrypt issues at most 5 identical certificates a week, which a lab applie
 | `/api/v1/search`, `/api/v1/questions`, `/api/v1/documents`, `/api/v1/reindex` | `librarian`, 8000 |
 | `/api/v1/usage`, `/api/v1/quotas`, `/api/v1/reports` | `observer`, 8000 |
 
-The internal port 8001 has no path: a request for `/internal/...` goes to Nextcloud, which answers 404, and the network policies refuse the proxies on port 8001 anyway (10.7). Funnel, which would open the address to the Internet (section 4.5), is not turned on: the Ingress has no `tailscale.com/funnel` annotation.
+The internal port 8001 has no path: a request for `/internal/...` goes to Nextcloud, which answers 404, and the network policies refuse the proxies on port 8001 anyway (10.7). Funnel, which would open the address to the Internet (section 4.5), is off: the Ingress has no `tailscale.com/funnel` annotation. The variable `funnel` (10.11) adds it to prod's Ingress: `terraform apply -var funnel=true` opens the address, and an apply without it closes it again. The lab is never opened.
 
 **Nextcloud behind the proxy.** The proxy terminates TLS and passes the requests to Nextcloud over plain HTTP. Settings of the Nextcloud image, read on every request, make Nextcloud trust the proxy and write HTTPS links: `TRUSTED_PROXIES=10.42.0.0/16` (the pod range, where the proxies are) and `OVERWRITEPROTOCOL=https`. `OVERWRITECLIURL=https://<name>.<tailnet>.ts.net` is the address that Nextcloud's command line uses in its links. The address is already one of Nextcloud's trusted domains (10.8).
 
@@ -1299,6 +1331,7 @@ Destroying the lab deletes its Ingress first: the operator removes the lab's pro
 | `tailnet_domain` | string, sensitive | none, set in `terraform.tfvars` | The tailnet's MagicDNS suffix, `<name>.ts.net`, part of the environment's address |
 | `secrets` | object of 14 strings, sensitive | none, set in `terraform.tfvars` | The passwords and tokens, the same values as in `.env.example` (10.5) |
 | `image_tag` | string | `sha-ae01dcd` | Tag of the watchman, librarian and observer images (9.3) |
+| `funnel` | bool | `false` | Whether Tailscale Funnel opens prod's address to the Internet (10.10) |
 | `nextcloud_admin_user` | string | `admin` | Name of Nextcloud's administrator, created at the installation |
 | `library_collections` | string | `Manuals,Invoices,Contracts,Medical,School,Taxes` | Top-level folders of the library that accept submissions |
 | `monthly_cost_eur` | string | `5.40` | Running cost of the platform a month, which observer's report splits among the members |

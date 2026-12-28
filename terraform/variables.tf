@@ -59,6 +59,12 @@ variable "image_tag" {
   default     = "sha-ae01dcd"
 }
 
+variable "funnel" {
+  description = "Whether Tailscale Funnel opens prod's address to the Internet. The lab is never opened."
+  type        = bool
+  default     = false
+}
+
 variable "nextcloud_admin_user" {
   description = "Name of Nextcloud's administrator, created at the installation."
   type        = string

@@ -43,6 +43,11 @@ variable "lets_encrypt_staging" {
   type        = bool
 }
 
+variable "funnel" {
+  description = "Whether Tailscale Funnel opens the ingress to the Internet."
+  type        = bool
+}
+
 variable "public_services" {
   description = "Port of the web interface or public API of each Service that the ingress routes to, by name (the name of its workload)."
   type        = map(number)
