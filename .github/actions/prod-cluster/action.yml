@@ -1,0 +1,184 @@
+# What a job of the CD workflow does before it runs Terraform on prod: it
+# joins the tailnet, writes the kubeconfig of the deployment account, installs
+# Terraform, reads the platform's passwords from the cluster and runs
+# terraform init. The job must name the prod environment and have the
+# permission "id-token: write". The repository's logs are public, so no step
+# prints a name, an address or a secret.
+name: Reach prod's cluster
+description: Join the tailnet, write the kubeconfig and initialize Terraform on prod's state.
+
+inputs:
+  ts-oauth-client-id:
+    description: Client ID of the federated credential at Tailscale.
+    required: true
+  ts-audience:
+    description: Audience of the federated credential at Tailscale.
+    required: true
+  k8s-server:
+    description: Address of the cluster's API on the tailnet.
+    required: true
+  k8s-ca-data:
+    description: The cluster's CA certificate, in base64.
+    required: true
+  k8s-token:
+    description: Token of the cluster's ServiceAccount deployer.
+    required: true
+  terraform-version:
+    description: Version of Terraform to install.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # The runner becomes a temporary device of the tailnet with the tag
+    # tag:ci, which may reach the cluster's API and nothing else. It logs in
+    # with the identity token that GitHub signs for the job, so no Tailscale
+    # secret exists. The action logs the device out when the job ends.
+    - name: Join the tailnet
+      uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+      with:
+        oauth-client-id: ${{ inputs.ts-oauth-client-id }}
+        audience: ${{ inputs.ts-audience }}
+        tags: tag:ci
+        version: 1.106.6
+        # Of tailscale_1.106.6_amd64.tgz. A cached copy would be installed
+        # without comparing it.
+        sha256sum: c5913f5e0ffe507759df6bdc318c6668b808dd798dd48ccdb085403c3b702eb7
+        use-cache: "false"
+        # The runner keeps its own DNS: the API is reached by its address.
+        args: --accept-dns=false
+        # Tailscale's own output names the tailnet and its devices.
+        log-mode: quiet
+
+    # At ~/.kube/config with a context named alexandria, where Terraform's
+    # backend and provider look for it.
+    - name: Write the kubeconfig
+      shell: bash
+      env:
+        K8S_SERVER: ${{ inputs.k8s-server }}
+        K8S_CA_DATA: ${{ inputs.k8s-ca-data }}
+        K8S_TOKEN: ${{ inputs.k8s-token }}
+      run: |
+        # The address without its scheme, and its host alone, as error messages print them
+        host=${K8S_SERVER#https://}
+        echo "::add-mask::${host}"
+        echo "::add-mask::${host%:*}"
+        umask 077
+        mkdir -p ~/.kube
+        cat > ~/.kube/config <<EOF
+        apiVersion: v1
+        kind: Config
+        clusters:
+          - name: alexandria
+            cluster:
+              server: ${K8S_SERVER}
+              certificate-authority-data: ${K8S_CA_DATA}
+        users:
+          - name: deployer
+            user:
+              token: ${K8S_TOKEN}
+        contexts:
+          - name: alexandria
+            context:
+              cluster: alexandria
+              user: deployer
+        current-context: alexandria
+        EOF
+
+    # Joining the tailnet returns before the cluster can be reached. kubectl's
+    # output is never printed: a connection error holds the API's address.
+    - name: Wait for the cluster's API
+      shell: bash
+      run: |
+        deadline=$((SECONDS + 180))
+        while (( SECONDS < deadline )); do
+          if answer=$(kubectl --context alexandria version --request-timeout=5s 2>&1); then
+            echo "The cluster's API answers"
+            exit 0
+          fi
+          if grep -qE 'Unauthorized|must be logged in' <<< "$answer"; then
+            echo "::error::The cluster's API refused the account's token"
+            exit 1
+          fi
+          sleep 5
+        done
+        echo "::error::The cluster's API did not answer within 3 minutes"
+        exit 1
+
+    - name: Install Terraform
+      uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+      with:
+        terraform_version: ${{ inputs.terraform-version }}
+        # The plain binary, without the wrapper that captures its output.
+        terraform_wrapper: false
+
+    # Terraform compares the cluster's Secrets with the variable "secrets", the
+    # platform's 14 passwords and tokens. They are not stored at GitHub: this
+    # step reads them from the Secrets of prod's two namespaces, which the
+    # account may read, and gives them to the job's later steps as
+    # TF_VAR_secrets. Every value is registered as a mask before that, so the
+    # log shows *** wherever one appears. kubectl's output goes straight into
+    # jq, and jq's error messages are discarded because they can quote its
+    # input.
+    - name: Read the platform's passwords from the cluster
+      shell: bash
+      run: |
+        read_secret() {
+          kubectl --context alexandria -n "$1" get secret "$2" -o json
+        }
+        if ! secrets=$(
+          {
+            read_secret alexandria-data postgres &&
+              read_secret alexandria-data redis &&
+              read_secret alexandria nextcloud &&
+              read_secret alexandria watchman
+          } | jq -cs '
+            (map({key: .metadata.name, value: (.data | map_values(@base64d))}) | from_entries) as $s
+            | {
+                postgres_password:           $s.postgres.POSTGRES_PASSWORD,
+                nextcloud_db_password:       $s.postgres.NEXTCLOUD_DB_PASSWORD,
+                watchman_db_password:        $s.postgres.WATCHMAN_DB_PASSWORD,
+                librarian_db_password:       $s.postgres.LIBRARIAN_DB_PASSWORD,
+                observer_db_password:        $s.postgres.OBSERVER_DB_PASSWORD,
+                redis_password:              $s.redis.REDIS_PASSWORD,
+                nextcloud_admin_password:    $s.nextcloud.NEXTCLOUD_ADMIN_PASSWORD,
+                alexandria_service_password: $s.nextcloud.ALEXANDRIA_SERVICE_PASSWORD,
+                observer_account_password:   $s.nextcloud.OBSERVER_ACCOUNT_PASSWORD,
+                demo_alice_password:         $s.nextcloud.DEMO_ALICE_PASSWORD,
+                demo_bob_password:           $s.nextcloud.DEMO_BOB_PASSWORD,
+                demo_carol_password:         $s.nextcloud.DEMO_CAROL_PASSWORD,
+                observer_internal_token:     $s.watchman.OBSERVER_INTERNAL_TOKEN,
+                webhook_secret:              $s.watchman.WEBHOOK_SECRET
+              }
+            # The same rule as the variable: no value is missing or empty.
+            | if all(.[]; type == "string" and test("^[A-Za-z0-9_-]{10,}$")) then . else error("incomplete") end
+          ' 2> /dev/null
+        ); then
+          echo "::error::Could not read the platform's passwords from the cluster's Secrets"
+          exit 1
+        fi
+        # The object as a whole too, so the later steps' headers show it as ***.
+        jq -r '.[] | "::add-mask::\(.)"' <<< "$secrets"
+        printf '::add-mask::%s\n' "$secrets"
+        printf 'TF_VAR_secrets=%s\n' "$secrets" >> "$GITHUB_ENV"
+        echo "The platform's 14 values are set for Terraform"
+
+    # TF_WORKSPACE picks prod's state: without it, init on a fresh runner works
+    # on the default workspace, whose state the account can't touch. The lock
+    # file is read-only, so the providers must match its checksums. Terraform's
+    # output stays out of the log, except its error messages.
+    - name: Initialize Terraform (terraform init)
+      shell: bash
+      env:
+        TF_WORKSPACE: prod
+      run: |
+        output="$RUNNER_TEMP/terraform-init.txt"
+        code=0
+        terraform -chdir=terraform init -input=false -no-color -lockfile=readonly > "$output" 2>&1 || code=$?
+        if (( code == 0 )); then
+          echo "Terraform is initialized on prod's state"
+        elif ! sed -n '/^Error/,$p' "$output" | grep -v '^ *Who:'; then
+          echo "terraform init failed without an error message"
+        fi
+        rm -f "$output"
+        exit "$code"

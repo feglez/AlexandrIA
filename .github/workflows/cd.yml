@@ -1,0 +1,161 @@
+# Continuous deployment. After every successful CI run on main it audits prod
+# for drift: terraform plan compares the cluster with the code of the commit
+# that CI tested, and the run fails if anything differs. The audit changes
+# nothing in the cluster.
+name: CD
+
+# Nothing else starts it. GitHub always runs main's copy of this file,
+# whatever started the CI run.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+# One run at a time on prod. A run that arrives meanwhile waits, and a newer
+# one takes its place in the queue.
+concurrency:
+  group: cd-prod
+  cancel-in-progress: false
+
+# Each job states what it needs.
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # Same version as in ci.yml and CONTRIBUTING.md.
+  TERRAFORM_VERSION: "1.17.3"
+
+jobs:
+  # Decides whether the run goes on. It has no environment and no secrets. A
+  # job of this workflow always counts as main for the environment's rule, so
+  # the CI run itself is checked here: it succeeded, and a push to main in
+  # this repository started it. A pull request, a fork, a tag or a manual run
+  # stops here.
+  trigger:
+    name: trigger
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      current: ${{ steps.head.outputs.current }}
+    steps:
+      # If main has moved on since CI tested this commit, the newer commit
+      # gets its own run and this one stops.
+      - name: Compare the tested commit with main's head
+        id: head
+        env:
+          TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          main_sha=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/main | cut -f1)
+          if [[ ! $main_sha =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not read main's head"
+            exit 1
+          fi
+          if [[ $main_sha == "$TESTED_SHA" ]]; then
+            echo "CI tested $TESTED_SHA, which is main's head"
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "CI tested $TESTED_SHA, but main is now at $main_sha: this run stops here"
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # The drift audit: terraform plan -detailed-exitcode on prod, as the
+  # deployment account. Exit code 0: prod matches the code. 2: something
+  # differs, and the job fails with the list of those objects. 1: an error.
+  audit:
+    name: audit
+    needs: trigger
+    if: needs.trigger.outputs.current == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    # Only a job that names the environment gets its secrets, and Tailscale's
+    # credential accepts only this environment's identity token.
+    environment: prod
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      # For every Terraform command. The workspace is never selected by hand.
+      TF_WORKSPACE: prod
+      TF_IN_AUTOMATION: "1"
+      TF_INPUT: "0"
+      TF_VAR_tailnet_domain: ${{ secrets.TAILNET_DOMAIN }}
+    steps:
+      # A plain checkout would get main's head.
+      - name: Check out the commit that CI tested
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+
+      - name: Reach prod's cluster
+        uses: ./.github/actions/prod-cluster
+        with:
+          ts-oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          ts-audience: ${{ secrets.TS_AUDIENCE }}
+          k8s-server: ${{ secrets.K8S_SERVER }}
+          k8s-ca-data: ${{ secrets.K8S_CA_DATA }}
+          k8s-token: ${{ secrets.K8S_TOKEN }}
+          terraform-version: ${{ env.TERRAFORM_VERSION }}
+
+      # image_tag is a variable, so the plan needs a value for it: the tag
+      # that prod runs, read from watchman's Deployment. With the default of
+      # variables.tf, images applied with another tag would count as drift.
+      - name: Read the image tag that prod runs
+        id: running
+        run: |
+          image=$(kubectl --context alexandria -n alexandria get deployment watchman \
+            -o 'jsonpath={.spec.template.spec.containers[0].image}')
+          tag=${image##*:}
+          if [[ ! $tag =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]]; then
+            echo "::error::Could not read the image tag of watchman's Deployment"
+            exit 1
+          fi
+          echo "Prod runs $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      # Terraform's output stays in a file and is deleted. The log, which is
+      # public, gets the plan's summary line, the addresses of the objects
+      # that differ and, after an error, the error messages (without the line
+      # that names who holds the state's lock).
+      - name: Audit prod for drift (terraform plan)
+        env:
+          RUNNING_TAG: ${{ steps.running.outputs.tag }}
+          TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          output="$RUNNER_TEMP/terraform-plan.txt"
+          code=0
+          terraform -chdir=terraform plan -detailed-exitcode -input=false -no-color -lock-timeout=5m \
+            -var "image_tag=$RUNNING_TAG" > "$output" 2>&1 || code=$?
+          case "$code" in
+            0)
+              grep -E '^No changes|^Plan:|^  # ' "$output" || true
+              echo "No drift: prod matches commit \`${TESTED_SHA:0:7}\`, with the images \`$RUNNING_TAG\`." >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            2)
+              grep -E '^Plan:|^  # ' "$output" || true
+              {
+                echo "Drift: prod differs from commit \`${TESTED_SHA:0:7}\`, with the images \`$RUNNING_TAG\`."
+                echo
+                sed -n 's/^  # \(.*\)$/- \1/p' "$output"
+              } >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::Drift: prod differs from the code. The log and the job summary list the objects"
+              ;;
+            *)
+              if ! sed -n '/^Error/,$p' "$output" | grep -v '^ *Who:'; then
+                echo "terraform plan failed without an error message"
+              fi
+              ;;
+          esac
+          rm -f "$output"
+          if (( code != 0 )); then
+            exit 1
+          fi
