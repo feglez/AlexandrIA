@@ -98,6 +98,17 @@ resource "kubernetes_job_v1" "bootstrap" {
 #
 # They run as the images' user 10001 with a read-only root filesystem and a
 # small writable /tmp. Each applies its database migrations when it starts.
+#
+# A new image reaches them as a rolling update without downtime:
+# - One service at a time, librarian, observer and watchman, in the order of
+#   their depends_on: the quotas have room for one extra librarian, and the
+#   services that consume watchman's events are updated before it.
+# - The new pod starts next to the old one, which is only stopped once the new
+#   one is ready (max_surge = 1, max_unavailable = 0). The probe's port opens
+#   after the migrations and, in librarian, after the model is loaded.
+# - The old pod waits 5 seconds before it gets the signal to stop (pre_stop).
+#   Requests still reach it while its address is being withdrawn from the
+#   Service, and the services close their ports as soon as they get the signal.
 
 # Curation workflow. Port 8000 is the public API; port 8001 receives
 # Nextcloud's webhook calls.
@@ -116,6 +127,14 @@ resource "kubernetes_deployment_v1" "watchman" {
       match_labels = local.labels.watchman
     }
 
+    strategy {
+      type = "RollingUpdate"
+      rolling_update {
+        max_surge       = "1"
+        max_unavailable = "0"
+      }
+    }
+
     template {
       metadata {
         labels = local.labels.watchman
@@ -124,6 +143,9 @@ resource "kubernetes_deployment_v1" "watchman" {
       spec {
         automount_service_account_token = false
         enable_service_links            = false
+        # The 5 seconds of pre_stop, the 60 that it waits for Nextcloud to store
+        # a file, and a margin.
+        termination_grace_period_seconds = 75
 
         security_context {
           run_as_non_root = true
@@ -189,6 +211,14 @@ resource "kubernetes_deployment_v1" "watchman" {
             timeout_seconds = 5
           }
 
+          lifecycle {
+            pre_stop {
+              exec {
+                command = ["sleep", "5"]
+              }
+            }
+          }
+
           security_context {
             read_only_root_filesystem  = true
             allow_privilege_escalation = false
@@ -220,7 +250,8 @@ resource "kubernetes_deployment_v1" "watchman" {
     }
   }
 
-  depends_on = [kubernetes_job_v1.bootstrap]
+  # The last of the three to be updated.
+  depends_on = [kubernetes_job_v1.bootstrap, kubernetes_deployment_v1.observer]
 }
 
 resource "kubernetes_service_v1" "watchman" {
@@ -262,6 +293,14 @@ resource "kubernetes_deployment_v1" "librarian" {
 
     selector {
       match_labels = local.labels.librarian
+    }
+
+    strategy {
+      type = "RollingUpdate"
+      rolling_update {
+        max_surge       = "1"
+        max_unavailable = "0"
+      }
     }
 
     template {
@@ -338,6 +377,14 @@ resource "kubernetes_deployment_v1" "librarian" {
             timeout_seconds = 5
           }
 
+          lifecycle {
+            pre_stop {
+              exec {
+                command = ["sleep", "5"]
+              }
+            }
+          }
+
           security_context {
             read_only_root_filesystem  = true
             allow_privilege_escalation = false
@@ -372,6 +419,7 @@ resource "kubernetes_deployment_v1" "librarian" {
   # Loading the embedding model takes a while on the Pi.
   timeouts {
     create = "15m"
+    update = "15m"
   }
 
   # As in compose, it starts once the model is downloaded (in prod).
@@ -411,6 +459,14 @@ resource "kubernetes_deployment_v1" "observer" {
 
     selector {
       match_labels = local.labels.observer
+    }
+
+    strategy {
+      type = "RollingUpdate"
+      rolling_update {
+        max_surge       = "1"
+        max_unavailable = "0"
+      }
     }
 
     template {
@@ -485,6 +541,14 @@ resource "kubernetes_deployment_v1" "observer" {
             timeout_seconds = 5
           }
 
+          lifecycle {
+            pre_stop {
+              exec {
+                command = ["sleep", "5"]
+              }
+            }
+          }
+
           security_context {
             read_only_root_filesystem  = true
             allow_privilege_escalation = false
@@ -515,7 +579,7 @@ resource "kubernetes_deployment_v1" "observer" {
     }
   }
 
-  depends_on = [kubernetes_job_v1.bootstrap]
+  depends_on = [kubernetes_job_v1.bootstrap, kubernetes_deployment_v1.librarian]
 }
 
 resource "kubernetes_service_v1" "observer" {
