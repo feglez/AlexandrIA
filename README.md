@@ -881,7 +881,7 @@ A new push to a pull request cancels the run that was in progress for it. Runs o
 
 | Job | What it does |
 |---|---|
-| `lint` | `ruff check` and `ruff format --check` on `services/`, hadolint on the three Dockerfiles, `docker compose config` with a copy of `.env.example`, and `terraform fmt -check` and `terraform validate` on `terraform/` (without the state backend, once for each environment of 10.6) and on the operator's root `terraform/operator` |
+| `lint` | `ruff check` and `ruff format --check` on `services/`, hadolint on the three Dockerfiles, `docker compose config` with a copy of `.env.example`, and `terraform fmt -check` and `terraform validate` on `terraform/` (without the state backend, once for each environment of 10.6) and on the two other roots, `terraform/operator` and `terraform/deployer` |
 | `test` | One job per service. It installs the locked dependencies with `uv sync --locked` and runs the unit and integration tests with pytest. PostgreSQL with pgvector and Redis run as service containers, from the same images as in `compose.yaml`. Nextcloud and Ollama are mocked. librarian's relevance tests search a small library in Spanish and English with the real embedding model, which is downloaded once and then restored from the Actions cache |
 | `build` | One job per service and architecture. It builds the image for `linux/amd64` on an x64 runner and for `linux/arm64` on an Arm runner, with a layer cache per service and architecture. On `main` and on tags it also pushes the image to GHCR by digest, without a tag |
 | `smoke` | Starts the local environment of section 7 from a clean checkout: `cp .env.example .env` and `docker compose up -d --build --wait`, without the `llm` profile. It fails if an image does not build, a container does not become healthy or the `bootstrap` job fails. Then it requests Nextcloud's `status.php` and each service's `/healthz` through the published ports, and runs [`tests/smoke/smoke.sh`](tests/smoke/smoke.sh): a curator sets the members' quotas, files are submitted through watchman, a curator approves one (it must appear in the library) and rejects another, the member follows both and gets a Nextcloud notification for each, withdraws a third one, a curator reads the moderation policy and saves it as a new version, a trusted member's file is published without a curator, and while observer is stopped the next one waits for a curator, the member searches the library (the answer's fields, a collection filter and invalid queries), librarian indexes the published file within 60 seconds of the approval and another member finds it by its meaning, the member asks a question about it, which fails because there is no language model in CI, and nobody else can read it, a question about a collection without documents is answered that the information was not found, a file in quarantine is not found, a published PDF that cannot be read is listed as `failed` for the curators, observer adds the published file, the accepted submissions, the searches and the answered questions to the member's usage, only a curator sees everyone's usage, a file over the submitter's quota is rejected, observer's internal port is not published, a curator gets last month's cost-split report, and the published file is moved to another collection in Nextcloud (the index follows it), re-indexed by a curator and deleted in Nextcloud (it leaves the index and the member's contribution). Each result is checked in Nextcloud, PostgreSQL and Redis |
@@ -919,7 +919,7 @@ To run the local environment with published images instead of building them, set
 
 ## 10. Infrastructure as code
 
-The platform on the Raspberry Pi is declared with [Terraform](https://developer.hashicorp.com/terraform) in [`terraform/`](terraform). This section describes the cluster it runs on, how the layers of a public cloud map to it, the layout of the code, where Terraform keeps its state, how the secrets are handled, the two environments, the network policies, the workloads and their resources, the ingress, the variables and outputs, and how to apply everything from scratch. The Terraform code declares the namespaces, the data tier (PostgreSQL and Redis), Nextcloud, the three services, the language model, the Tailscale Kubernetes operator and the ingress that serves the platform over the tailnet.
+The platform on the Raspberry Pi is declared with [Terraform](https://developer.hashicorp.com/terraform) in [`terraform/`](terraform). This section describes the cluster it runs on, how the layers of a public cloud map to it, the layout of the code, where Terraform keeps its state, how the secrets are handled, the two environments, the network policies, the workloads and their resources, the ingress, the variables and outputs, how to apply everything from scratch, and the deployment account. The Terraform code declares the namespaces, the data tier (PostgreSQL and Redis), Nextcloud, the three services, the language model, the Tailscale Kubernetes operator, the ingress that serves the platform over the tailnet, and the deployment account with its permissions.
 
 ### 10.1 The private cloud
 
@@ -968,9 +968,15 @@ terraform/
 │       ├── nextcloud.tf      Nextcloud, its cron and its webhook worker
 │       ├── services.tf       the bootstrap Job, watchman, librarian and observer
 │       └── ollama.tf         Ollama and the Job that downloads its model
-└── operator/                 a root of its own for the Tailscale operator (10.10)
-    ├── providers.tf          versions of Terraform and the providers, its own state, the helm and kubernetes providers
-    ├── main.tf               the operator's Helm release, and the LimitRange and ResourceQuota of its namespace
+├── operator/                 a root of its own for the Tailscale operator (10.10)
+│   ├── providers.tf          versions of Terraform and the providers, its own state, the helm and kubernetes providers
+│   ├── main.tf               the operator's Helm release, and the LimitRange and ResourceQuota of its namespace
+│   ├── variables.tf
+│   ├── outputs.tf
+│   └── .terraform.lock.hcl
+└── deployer/                 a root of its own for the deployment account (10.13)
+    ├── providers.tf          versions of Terraform and the provider, its own state, the kubernetes provider
+    ├── main.tf               the ServiceAccount, its Roles and its ClusterRole, with their bindings
     ├── variables.tf
     ├── outputs.tf
     └── .terraform.lock.hcl
@@ -979,6 +985,8 @@ terraform/
 Each module has its own `main.tf`, `variables.tf` and `outputs.tf`, and configures no provider; the compute module keeps its workloads in three more files. The root passes the modules the environment's settings and each other's outputs. It also reads two scripts of the local environment with `file()`, the PostgreSQL init script [`compose/postgres/initdb/01-databases.sh`](compose/postgres/initdb/01-databases.sh) and Nextcloud's post-installation hook [`compose/nextcloud/hooks/post-installation/10-alexandria.sh`](compose/nextcloud/hooks/post-installation/10-alexandria.sh), and the modules mount them from ConfigMaps, so the cluster and compose set up the databases and Nextcloud with the same scripts.
 
 The operator has a root of its own, `terraform/operator`, with its own state. Its Helm chart installs the definition (CRD) of the ProxyClass that the network module declares, and Terraform can only plan a ProxyClass once that definition is in the cluster. In the same root, every apply from scratch would need two runs. So the operator is applied once, before the environments, and both environments use it.
+
+The deployment account has a third root, `terraform/deployer`, also with its own state. The account may apply the platform's root, so its own permissions are kept out of it: they are applied by hand, with the cluster's admin key, and the account can change neither them nor this root's state (10.13).
 
 ### 10.4 Remote state and locking
 
@@ -1366,6 +1374,18 @@ Destroying the lab deletes its Ingress first: the operator removes the lab's pro
 | `chart_version` | `1.106.4` |
 | `ingress_class` | `tailscale` |
 
+**Deployer root** (`terraform/deployer/`):
+
+| Variable | Type | Default | Description |
+|---|---|---|---|
+| `kubeconfig_path` | string | `~/.kube/config` | Path of the kubeconfig file that reaches the cluster |
+| `kube_context` | string | `alexandria` | Context of the kubeconfig file to use |
+
+| Output | Value |
+|---|---|
+| `service_account` | `deployer` |
+| `namespace` | `terraform-state` |
+
 ### 10.12 Applying from scratch
 
 Outside this repository: the cluster of 10.1 with its kubeconfig, and a tailnet with MagicDNS and HTTPS certificates turned on, whose policy defines the tag `tag:k8s-operator` and lets it own `tag:k8s`, the tag of the proxies.
@@ -1405,6 +1425,39 @@ terraform -chdir=terraform plan -detailed-exitcode   # exits with 0: the cluster
 ```
 
 The first apply of prod takes several minutes: Nextcloud installs itself, and the Pi downloads Ollama's image and model. The first request to the address then waits for its certificate. The lab is applied the same way from its own workspace, and destroyed afterwards (10.6).
+
+Last, the deployment account (10.13), after prod because two of its Roles are in prod's namespaces:
+
+```bash
+terraform -chdir=terraform/deployer init
+terraform -chdir=terraform/deployer apply
+```
+
+### 10.13 The deployment account
+
+GitHub Actions gets an account of its own on the cluster, the ServiceAccount `deployer`, so the cluster's admin key stays out of GitHub. The account is for two things on prod: the drift audit, `terraform plan`, and the deployment of new images, `terraform apply` with another `image_tag` (10.8). [`terraform/deployer`](terraform/deployer) declares it with nine objects: the ServiceAccount, a Role and a RoleBinding in each of three namespaces, and a ClusterRole with its binding.
+
+| Where | It can read | It can change |
+|---|---|---|
+| `alexandria` | Every kind of object that Terraform manages there, one object at a time: Secrets, ConfigMaps, volume claims, Services, the LimitRange, the ResourceQuota, Deployments, Jobs, NetworkPolicies, the Ingress and the Namespace itself | The Deployments `watchman`, `librarian` and `observer` (patch). It can delete the Job `bootstrap`, and create Jobs |
+| `alexandria-data` | The same kinds, except Jobs and Ingresses, which this namespace doesn't have | Nothing |
+| `terraform-state` | Every Secret, by listing them: Terraform's backend finds its state with a label, and such a list can't be limited to some names | Prod's state (`tfstate-prod-alexandria`) and prod's lock (`lock-tfstate-prod-alexandria`) |
+| Outside any namespace | The list of resource definitions (CRDs), which every plan with a ProxyClass reads, and prod's ProxyClass | Nothing |
+
+That is what a new `image_tag` needs: the three Deployments change in place, and `bootstrap` is deleted and created again. Changes to anything else in prod (a network policy, a quota, the Ingress, a Secret, another Deployment) are refused to the account and are applied from the laptop. It has no rights in the lab's namespaces or in `tailscale`, so the lab and the operator are always applied from the laptop too.
+
+These permissions limit what the account can change. They don't hide the platform's passwords from it: it reads them in the state and in the Secrets of the two namespaces, as every plan does. It can't read the operator's OAuth client, which is in the `tailscale` namespace, or the cluster's admin key.
+
+**What it must never be given:**
+
+- any verb on Roles, ClusterRoles or their bindings, on ServiceAccounts or their tokens, or `impersonate`, because it could widen its own permissions;
+- more than `get` on the two Namespaces, whose labels enforce Pod Security, or on the ProxyClass, which sets the image and the privileges of the ingress proxy;
+- anything in the `tailscale` or `kube-system` namespaces, or outside the namespaces beyond the two reads of the table;
+- `pods/exec` or `pods/log`, or write access to the Services and the Ingress, because the Tailscale operator acts on their annotations: they can add devices to the tailnet or open an address to the Internet.
+
+An account that can patch a Deployment chooses what its pods run, so the limit on those pods has to come from somewhere else. The Pod Security level of the namespaces (10.6) refuses a privileged pod and any pod that asks for the node's network or its folders, and the quotas (10.9) and the network policies (10.7) apply to every pod.
+
+**Applying and widening it.** The root is applied by hand with the admin kubeconfig, never by the account. If a deployment ever needs one more permission, a pull request adds exactly that one to `main.tf`, and it is applied from the laptop after the merge. A permission added by hand to one of these Roles shows up as drift in `terraform -chdir=terraform/deployer plan`; another Role bound to the account by hand would not, since Terraform only reads its own nine objects. The ServiceAccount has `prevent_destroy`, because its tokens die with it, even if another one is created with the same name. Terraform makes no token: they are created by hand with `kubectl create token` and expire, so none is in the state.
 
 ---
 

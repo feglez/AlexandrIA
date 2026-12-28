@@ -96,6 +96,12 @@ jobs:
           terraform -chdir=terraform/operator init -backend=false -input=false
           terraform -chdir=terraform/operator validate
 
+      # The root of the deployer's account, like the operator's.
+      - name: Validate the deployer's Terraform code (terraform validate)
+        run: |
+          terraform -chdir=terraform/deployer init -backend=false -input=false
+          terraform -chdir=terraform/deployer validate
+
   test:
     name: test (${{ matrix.service }})
     runs-on: ubuntu-26.04
