@@ -28,6 +28,10 @@ resource "kubernetes_namespace_v1" "this" {
     name = each.value
     labels = {
       "app.kubernetes.io/part-of" = "alexandria"
+      # The API server refuses pods that ask for more than the baseline level
+      # of the Pod Security Standards allows: privileged containers, the
+      # node's network or processes, folders of the node.
+      "pod-security.kubernetes.io/enforce" = "baseline"
     }
   }
 
