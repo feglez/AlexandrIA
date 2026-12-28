@@ -16,8 +16,9 @@ locals {
       llm = true
       # Adds the guard below.
       protect = true
+      # The apps quota has room for the extra pod of a rolling update.
       quotas = {
-        apps = { requests_cpu = "1", requests_memory = "2304Mi", limits_cpu = "8", limits_memory = "9Gi" }
+        apps = { requests_cpu = "1100m", requests_memory = "2240Mi", limits_cpu = "8", limits_memory = "9Gi" }
         data = { requests_cpu = "200m", requests_memory = "256Mi", limits_cpu = "2", limits_memory = "1Gi" }
       }
     }
@@ -32,7 +33,7 @@ locals {
       llm     = false
       protect = false
       quotas = {
-        apps = { requests_cpu = "600m", requests_memory = "1280Mi", limits_cpu = "5", limits_memory = "5Gi" }
+        apps = { requests_cpu = "800m", requests_memory = "1600Mi", limits_cpu = "6", limits_memory = "6Gi" }
         data = { requests_cpu = "200m", requests_memory = "256Mi", limits_cpu = "2", limits_memory = "1Gi" }
       }
     }
