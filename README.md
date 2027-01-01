@@ -681,7 +681,8 @@ Only months that are over (UTC) have a report: the current month or a later one 
 - **Branching:** trunk-based with short-lived feature branches (`feat/...`, `fix/...`, `docs/...`, `build/...`, `ci/...`), squash-merged into a protected `main` through pull requests. Details in [CONTRIBUTING.md](CONTRIBUTING.md).
 - **Commits:** [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`, `build:` for images and compose, `ci:` for the workflow), with the service or area as scope (`feat(watchman): ...`, `feat(infra): ...` for the Terraform code).
 - **Merging:** a pull request can only be merged once the `ci-ok` check of the CI workflow is green (section 9). [PR #24](https://github.com/feglez/AlexandrIA/pull/24) shows it: its lint job failed, the merge button stayed disabled, and it was closed without merging.
-- **Infrastructure changes:** the Terraform code of section 10 changes through pull requests too, and CI checks its format and validates it (9.2). Each change is applied first to the `lab` environment from its branch and checked there: `check-paths.sh`, the change's own checks, and `terraform plan -detailed-exitcode`, which exits with 0 when the cluster matches the code. Then the lab is destroyed. `prod` is applied only from `main`, after the merge (10.6). A change made to the cluster by hand shows up in the next `terraform plan`, and `terraform apply` undoes it (section 11). After every merge, once CI has passed on `main`, a second workflow runs that plan on prod and fails if the cluster differs from the code (section 12).
+- **Infrastructure changes:** the Terraform code of section 10 changes through pull requests too, and CI checks its format and validates it (9.2). Each change is applied first to the `lab` environment from its branch and checked there: `check-paths.sh`, the change's own checks, and `terraform plan -detailed-exitcode`, which exits with 0 when the cluster matches the code. Then the lab is destroyed. `prod` is applied only from `main`, after the merge (10.6). A change made to the cluster by hand shows up in the next `terraform plan`, and `terraform apply` undoes it (section 11).
+- **Deployment:** after every merge, CI runs again on `main` and publishes the commit's images (9.3). Once it has passed, a second workflow audits prod (`terraform plan -detailed-exitcode`) and stops if the cluster differs from the code. Otherwise it deploys the new images with a rolling update, with no manual step (section 12). The workflow deploys images and nothing else: a merged change to the Terraform code is applied to prod from the laptop, as above, and the audit holds the deployment back until it is.
 - **User stories:** GitHub Issues created from the [user story template](.github/ISSUE_TEMPLATE/user_story.md), labelled `user-story`, with acceptance criteria and a task checklist, and assigned to a milestone per Hito. The initial backlog is in [`docs/backlog/`](docs/backlog).
 - **Pull requests:** [PR template](.github/PULL_REQUEST_TEMPLATE.md) linking the user story it closes.
 
@@ -877,7 +878,7 @@ watchman and observer add about 76 MB of virtualenv to the base image. In librar
 | Push of a tag `v*` | The same, and the images also get the version tags |
 | Manual run (`workflow_dispatch`) | The same as a pull request |
 
-A new push to a pull request cancels the run that was in progress for it. Runs on `main` and on tags are never cancelled, so every commit on `main` gets its images. A run for a push to `main` that passes starts the CD workflow (section 12).
+A new push to a pull request cancels the run that was in progress for it. Runs on `main` and on tags are never cancelled, so every commit on `main` gets its images. A run for a push to `main` that passes starts the CD workflow, which deploys the images that the run published (section 12).
 
 ### 9.2 Jobs
 
@@ -1120,6 +1121,16 @@ terraform/check-paths.sh alexandria-lab alexandria-lab-data
 terraform -chdir=terraform destroy
 ```
 
+**Prod's images.** The images of the three services in prod are deployed by the CD workflow, which applies the tag of each merged commit (12.5). So prod usually runs another tag than the default of `image_tag` (10.11), which is the tag that a new environment starts with: the lab, or prod on a new cluster. A plan or an apply of prod from the laptop has to name the tag that prod runs, or it would put the default's images back. The tag is read from watchman's Deployment, the last one that a deployment updates:
+
+```bash
+terraform -chdir=terraform workspace select prod
+image=$(kubectl --context alexandria -n alexandria get deployment watchman -o 'jsonpath={.spec.template.spec.containers[0].image}')
+terraform -chdir=terraform plan -var "image_tag=${image##*:}"
+```
+
+A plan without the variable shows the slip before anything is applied: it lists the three services as changed and `bootstrap` as replaced.
+
 **The guard.** `main.tf` declares an empty resource that exists only in prod and cannot be destroyed:
 
 ```hcl
@@ -1210,13 +1221,13 @@ Every container of the local environment (7.2) runs on the cluster, with the sam
 | `ollama` (prod) | Deployment | `ollama/ollama:0.40.16` | `ollama-models` (10 GiB) | Recreate |
 | `ollama-pull` (prod) | Job | `ollama/ollama:0.40.16` | none | Runs once, when it is created |
 
-The volumes are PersistentVolumeClaims declared in Terraform, so they are in its state and `destroy` deletes them. A StatefulSet would create its claims by itself, outside the state, and they would survive a `destroy`. PostgreSQL, Redis, Nextcloud and Ollama use the `Recreate` strategy, so an old and a new pod of the same workload never run from the same volume at once. Every Deployment states `replicas = 1`, so a manual change of the replica count shows up in `terraform plan`. The variable `image_tag` picks the services' images: a tag that CI published for a commit of `main` (`sha-<commit>`, 9.3).
+The volumes are PersistentVolumeClaims declared in Terraform, so they are in its state and `destroy` deletes them. A StatefulSet would create its claims by itself, outside the state, and they would survive a `destroy`. PostgreSQL, Redis, Nextcloud and Ollama use the `Recreate` strategy, so an old and a new pod of the same workload never run from the same volume at once. Every Deployment states `replicas = 1`, so a manual change of the replica count shows up in `terraform plan`. The variable `image_tag` picks the services' images: a tag that CI published for a commit of `main` (`sha-<commit>`, 9.3). In prod, the CD workflow applies the tag of each merged commit (12.5).
 
 Every pod runs without a service account token and without the Services' environment variables, and every container has requests below its limits (10.9). watchman, librarian, observer and `bootstrap` run as the images' user 10001 with a read-only root filesystem, no Linux capabilities and no privilege escalation. librarian also gets `EMBEDDING_THREADS=1` and `OLLAMA_NUM_THREAD=2`, Ollama's CPU limit (5.3), which compose leaves unset, so that no thread waits for a CPU.
 
 **Nextcloud** installs itself on the first start, as in compose, with three trusted domains: `localhost`, `nextcloud` (the name the services use) and the environment's address, `<hostname>.<tailnet>.ts.net`, which is known before anything serves it. The services' links (`PUBLIC_BASE_URL`) use the same address. The post-installation hook comes from compose's file (10.3). Its cron and its webhook worker are separate Deployments that use Nextcloud's volumes.
 
-**The Jobs.** `bootstrap` runs once, when Terraform creates it, and the services start after it (compose runs it on every start). `ollama-pull` downloads the model once, and librarian starts after it, as in compose. The lab has no language model, so its questions fail with "The language model is not available", as in CI.
+**The Jobs.** `bootstrap` runs once, when Terraform creates it, and the services start after it (compose runs it on every start). A new `image_tag` creates it again (below). `ollama-pull` downloads the model once, and librarian starts after it, as in compose. The lab has no language model, so its questions fail with "The language model is not available", as in CI.
 
 **Start order.** Terraform follows compose's order through references and `depends_on`, and waits until each Deployment is ready, and each Job has finished, before it creates what comes after:
 
@@ -1232,7 +1243,7 @@ Every pod runs without a service account token and without the Services' environ
 
 The ProxyClass waits for nothing: it only takes effect when the Ingress names it.
 
-**Rolling out a new image.** A new `image_tag` replaces the `bootstrap` Job, whose template can't change in place, so it checks the folders, the share and the webhook again with the new image. The services then change one at a time, in the order of the list above, so librarian and observer are updated before watchman, whose events they consume. For each one:
+**Rolling out a new image.** This is what a deployment of the CD workflow applies to prod (12.5). A new `image_tag` replaces the `bootstrap` Job, whose template can't change in place, so it checks the folders, the share and the webhook again with the new image. The services then change one at a time, in the order of the list above, so librarian and observer are updated before watchman, whose events they consume. For each one:
 
 - The strategy is written out, `RollingUpdate` with `maxSurge: 1` and `maxUnavailable: 0`: the new pod starts next to the old one, and the old one is only stopped once the new one is ready.
 - A pod is ready when its readiness probe, `GET /healthz` on port 8000 every 10 seconds, gets an answer. The service opens that port after its database migrations and, in librarian, after loading the embedding model, so a ready pod can serve. Two versions run side by side for a moment: the migrations take a lock in PostgreSQL, and the background workers of both pods share their work through PostgreSQL and Redis.
@@ -1322,7 +1333,7 @@ Let's Encrypt issues at most 5 identical certificates a week, which a lab applie
 | `/api/v1/search`, `/api/v1/questions`, `/api/v1/documents`, `/api/v1/reindex` | `librarian`, 8000 |
 | `/api/v1/usage`, `/api/v1/quotas`, `/api/v1/reports` | `observer`, 8000 |
 
-The internal port 8001 has no path: a request for `/internal/...` goes to Nextcloud, which answers 404, and the network policies refuse the proxies on port 8001 anyway (10.7). Funnel, which would open the address to the Internet (section 4.5), is off: the Ingress has no `tailscale.com/funnel` annotation. The variable `funnel` (10.11) adds it to prod's Ingress: `terraform apply -var funnel=true` opens the address, and an apply without it closes it again. The lab is never opened.
+The internal port 8001 has no path: a request for `/internal/...` goes to Nextcloud, which answers 404, and the network policies refuse the proxies on port 8001 anyway (10.7). Funnel, which would open the address to the Internet (section 4.5), is off: the Ingress has no `tailscale.com/funnel` annotation. The variable `funnel` (10.11) adds it to prod's Ingress: `terraform apply -var funnel=true -var "image_tag=$tag"`, with the tag that prod runs (10.6), opens the address, and the same apply without `funnel` closes it again. The lab is never opened.
 
 **Nextcloud behind the proxy.** The proxy terminates TLS and passes the requests to Nextcloud over plain HTTP. Settings of the Nextcloud image, read on every request, make Nextcloud trust the proxy and write HTTPS links: `TRUSTED_PROXIES=10.42.0.0/16` (the pod range, where the proxies are) and `OVERWRITEPROTOCOL=https`. `OVERWRITECLIURL=https://<name>.<tailnet>.ts.net` is the address that Nextcloud's command line uses in its links. The address is already one of Nextcloud's trusted domains (10.8).
 
@@ -1340,7 +1351,7 @@ Destroying the lab deletes its Ingress first: the operator removes the lab's pro
 | `kube_context` | string | `alexandria` | Context of the kubeconfig file to use |
 | `tailnet_domain` | string, sensitive | none, set in `terraform.tfvars` | The tailnet's MagicDNS suffix, `<name>.ts.net`, part of the environment's address |
 | `secrets` | object of 14 strings, sensitive | none, set in `terraform.tfvars` | The passwords and tokens, the same values as in `.env.example` (10.5) |
-| `image_tag` | string | `sha-ae01dcd` | Tag of the watchman, librarian and observer images (9.3) |
+| `image_tag` | string | `sha-ae01dcd` | Tag of the watchman, librarian and observer images (9.3). The default is the tag that a new environment starts with. In prod, the CD workflow applies the tag of each merged commit, and a plan from the laptop names the tag that prod runs (10.6) |
 | `funnel` | bool | `false` | Whether Tailscale Funnel opens prod's address to the Internet (10.10) |
 | `nextcloud_admin_user` | string | `admin` | Name of Nextcloud's administrator, created at the installation |
 | `library_collections` | string | `Manuals,Invoices,Contracts,Medical,School,Taxes` | Top-level folders of the library that accept submissions |
@@ -1437,7 +1448,7 @@ terraform -chdir=terraform/deployer apply
 
 ### 10.13 The deployment account
 
-GitHub Actions gets an account of its own on the cluster, the ServiceAccount `deployer`, so the cluster's admin key stays out of GitHub. The CD workflow (section 12) runs as this account. The account is for two things on prod: the drift audit, `terraform plan`, and the deployment of new images, `terraform apply` with another `image_tag` (10.8). [`terraform/deployer`](terraform/deployer) declares it with nine objects: the ServiceAccount, a Role and a RoleBinding in each of three namespaces, and a ClusterRole with its binding.
+GitHub Actions gets an account of its own on the cluster, the ServiceAccount `deployer`, so the cluster's admin key stays out of GitHub. The CD workflow (section 12) runs as this account. The account is for two things on prod: the drift audit, `terraform plan` (12.4), and the deployment of new images, `terraform apply` with another `image_tag` (12.5). [`terraform/deployer`](terraform/deployer) declares it with nine objects: the ServiceAccount, a Role and a RoleBinding in each of three namespaces, and a ClusterRole with its binding.
 
 | Where | It can read | It can change |
 |---|---|---|
@@ -1743,7 +1754,7 @@ terraform/drift-experiment.sh ~/drift-logs
 
 ## 12. Continuous deployment
 
-[`.github/workflows/cd.yml`](.github/workflows/cd.yml) is a second GitHub Actions workflow, which starts by itself when CI has passed on `main`. It reaches the cluster on the Raspberry Pi as the deployment account (10.13) and audits prod for drift: `terraform plan -detailed-exitcode` compares the cluster with the code of the commit that CI tested, and the run fails if anything differs. The audit changes nothing in the cluster. Its runs are listed in the [Actions tab](https://github.com/feglez/AlexandrIA/actions/workflows/cd.yml).
+[`.github/workflows/cd.yml`](.github/workflows/cd.yml) is a second GitHub Actions workflow, which starts by itself when CI has passed on `main`. It reaches the cluster on the Raspberry Pi as the deployment account (10.13) and first audits prod for drift: `terraform plan -detailed-exitcode` compares the cluster with the code of the commit that CI tested, and the run stops if anything differs. If prod matches the code, it deploys the images that CI published for that commit: `terraform apply` with their tag, which updates the three services one at a time with a rolling update. Its runs are listed in the [Actions tab](https://github.com/feglez/AlexandrIA/actions/workflows/cd.yml).
 
 ### 12.1 Trigger
 
@@ -1751,28 +1762,29 @@ The workflow has one trigger, `workflow_run`: it starts when a run of the CI wor
 
 | CI run | What the CD workflow does |
 |---|---|
-| A push to `main`, which is what a merged pull request is, and CI passed | The audit |
-| The same, and CI failed or was cancelled | Nothing: `trigger` is skipped, and `audit` with it |
+| A push to `main`, which is what a merged pull request is, and CI passed | The audit and, if prod matches the code, the deployment |
+| The same, and CI failed or was cancelled | Nothing: `trigger` is skipped, and the other two jobs with it |
 | A pull request | Nothing. Its CI run belongs to the pull request's branch, so the workflow doesn't start. If it comes from a fork whose branch is also called `main`, the workflow starts and `trigger` is skipped (13.4) |
 | A tag `v*` | Nothing: the branch of that CI run is the tag's name, so the workflow doesn't start |
 | A manual CI run on `main` | Nothing: `trigger` is skipped, because no push started the CI run |
 
-Only one run works on prod at a time (`concurrency`, with the group `cd-prod`). A run that arrives meanwhile waits for the one in progress, and GitHub keeps only the newest run waiting.
+Only one run works on prod at a time (`concurrency`, with the group `cd-prod`). A run that arrives meanwhile waits for the one in progress, and GitHub keeps only the newest run waiting: an older run that was waiting is cancelled. Every run of the workflow enters the group, also one that then does nothing, such as a run that `trigger` skips or a run for a commit that is no longer the head of `main`. If such a run arrives while one deployment is in progress and another is waiting, the waiting one is cancelled and its commit is not deployed then. The next merge deploys the newest commit, which contains it.
 
 ### 12.2 Jobs
 
 | Job | What it does |
 |---|---|
-| `trigger` | Decides whether the run goes on. It has no environment, no secrets and no permissions. It only runs if the CI run succeeded and a push to `main` in this repository started it. Then it compares the commit that CI tested with the head of `main` (`git ls-remote`): if `main` has moved on, the run stops here, because the newer commit gets a run of its own |
-| `audit` | Runs in the `prod` environment, after `trigger`. It checks out the commit that CI tested, reaches the cluster (12.3), reads the image tag that prod runs and runs the plan (12.4) |
+| `trigger` | Decides whether the run goes on. It has no environment, no secrets and no permissions. It only runs if the CI run succeeded and a push to `main` in this repository started it. Then it compares the commit that CI tested with the head of `main` (`git ls-remote`): if `main` has moved on, the run stops here, because the newer commit gets a run of its own. Otherwise it names the images to deploy: the tag `sha-` and the first 7 characters of that commit (9.3) |
+| `audit` | Runs in the `prod` environment, after `trigger`. It checks out the commit that CI tested, reaches the cluster (12.3), reads the image tag that prod runs and runs the plan (12.4). If it fails, `deploy` is skipped |
+| `deploy` | Runs in the `prod` environment, only if `audit` passed. It checks out the same commit, reaches the cluster in the same way and runs `terraform apply` with the new image tag (12.5). Then it runs the audit's plan again with that tag, which must find no difference, and reads the three Deployments: each must run the new image with its replica ready. The job's summary lists them |
 
-Both jobs run on `ubuntu-26.04` runners. As in CI, every action is pinned to the commit of a release, and Terraform is the same 1.17.3.
+The three jobs run on `ubuntu-26.04` runners. As in CI, every action is pinned to the commit of a release, and Terraform is the same 1.17.3.
 
 ### 12.3 Reaching the cluster
 
-The cluster's API is not on the Internet: it is reached over Tailscale, like the platform (10.1). The job runs on one of GitHub's own runners, which joins the tailnet while the job lasts. The other option was a self-hosted runner on the Pi, and it was discarded: it would be a process that stays inside the home network and runs whatever a workflow tells it to, and [GitHub's security guide](https://docs.github.com/en/actions/reference/security/secure-use) says that self-hosted runners should almost never be used for public repositories, because anyone can open a pull request against the repository and compromise the runner.
+The cluster's API is not on the Internet: it is reached over Tailscale, like the platform (10.1). `audit` and `deploy` each run on one of GitHub's own runners, which joins the tailnet while the job lasts. The other option was a self-hosted runner on the Pi, and it was discarded: it would be a process that stays inside the home network and runs whatever a workflow tells it to, and [GitHub's security guide](https://docs.github.com/en/actions/reference/security/secure-use) says that self-hosted runners should almost never be used for public repositories, because anyone can open a pull request against the repository and compromise the runner.
 
-The steps are a local composite action, [`.github/actions/prod-cluster/action.yml`](.github/actions/prod-cluster/action.yml), which gets the secrets of 13.2 as inputs:
+The steps are a local composite action, [`.github/actions/prod-cluster/action.yml`](.github/actions/prod-cluster/action.yml), which both jobs use and which gets the secrets of 13.2 as inputs:
 
 1. **Join the tailnet.** [Tailscale's GitHub Action](https://github.com/tailscale/github-action) (4.4.0) installs the Tailscale client (1.106.6, compared with its checksum) and logs the runner in as a temporary device with the tag `tag:ci`. The tailnet's rules let that tag open one port, the cluster's API on the Pi. It can't open the platform's address, and nothing can connect to the runner. It logs in with workload identity federation: GitHub signs an identity token (OIDC) for the job, which is why the job has the permission `id-token: write`, and Tailscale's credential accepts only the token of a job of this repository's `prod` environment. So no Tailscale key is stored anywhere. When the job ends, the action logs the device out and it leaves the tailnet.
 2. **Write the kubeconfig** in `~/.kube/config`, with a context named `alexandria`, which is where Terraform's backend and provider look for it (10.4). It is built from three secrets: the address of the API on the tailnet, the cluster's CA certificate and the account's token. The API is reached by its address, so the runner keeps its own DNS (`--accept-dns=false`).
@@ -1795,19 +1807,46 @@ terraform -chdir=terraform plan -detailed-exitcode -input=false -no-color -lock-
 | 2 | Something differs | Fails. The log and the job's summary list the objects that differ, one line each, such as `module.compute.kubernetes_deployment_v1.observer will be updated in-place` |
 | 1 | Terraform could not finish the plan | Fails, with Terraform's error messages in the log |
 
-On drift the workflow stops. It never runs `terraform apply`: a difference means that someone has to look. From the laptop, `terraform plan` shows the whole difference, and then either `terraform apply` puts prod back as the code says (section 11) or the code is changed.
+On drift the workflow stops: `deploy` is skipped, and nothing is applied to put prod back. A difference means that someone has to look. From the laptop, `terraform plan` with the tag that prod runs (10.6) shows the whole difference, and then either `terraform apply` with the same tag puts prod back as the code says (section 11) or the code is changed. "Re-run failed jobs" on the run then runs the audit again and, if it passes, the deployment.
 
-**The image tag.** `image_tag` is a variable (10.11), so the plan needs a value for it. The audit uses the tag that prod runs, which it reads from watchman's Deployment with `kubectl`. The plan then checks that the three services and the `bootstrap` Job all run that tag, and compares everything else with the code.
+**The image tag.** `image_tag` is a variable (10.11), so the plan needs a value for it. The audit uses the tag that prod runs, which it reads from watchman's Deployment with `kubectl`. The plan then checks that the three services and the `bootstrap` Job all run that tag, and compares everything else with the code. So the images of the last deployment are never drift. watchman is the last service that a deployment updates, so its tag only changes when a deployment has finished, and a deployment that stopped halfway shows up as drift in the next run (12.5).
 
 **The lock.** The plan takes the lock of prod's state (10.4) and waits up to 5 minutes for it, so an apply from the laptop that is in progress finishes first.
 
-**A merged change to the Terraform code** is not applied by this workflow: prod is applied from the laptop after the merge (10.6). Until then the code is ahead of the cluster, and the audit reports that as drift too. After the apply, "Re-run failed jobs" on the run makes the audit pass.
+**A merged change to the Terraform code** is not applied by this workflow, which deploys images and nothing else: prod is applied from the laptop after the merge (10.6). Until then the code is ahead of the cluster, the audit reports that as drift too, and the commit's images wait. After the apply, "Re-run failed jobs" on the run makes the audit pass, and the deployment follows.
 
 **What the audit doesn't see:**
 
 - A change to one of the four passwords that are in a single Secret: PostgreSQL's administrator password and the three demo accounts'. The audit reads the passwords from the cluster (13.2), so it compares those Secrets with themselves. Each of the other ten values is in at least two Secrets, and a change by hand to one of them shows up as a difference with the other. A plan from the laptop, with `terraform.tfvars`, compares all 14.
 - Objects that Terraform doesn't manage, such as a pod started by hand: Terraform only reads what its state lists.
 - The other two roots. The operator's root (10.10) and the account's own root (10.13) are out of the account's reach, and are planned from the laptop.
+
+### 12.5 Deployment and rolling update
+
+`deploy` applies the same Terraform code as the audit, with one value changed, the image tag:
+
+```bash
+terraform -chdir=terraform apply -auto-approve -input=false -no-color -lock-timeout=5m -var "image_tag=$NEW_TAG"
+```
+
+`$NEW_TAG` is the tag that CI gave the images of the tested commit, `sha-<first 7 characters of the commit>` (9.3). CI passes on `main` only after it has published them, so they are in the registry when the workflow starts, and the Pi pulls them from there. Each commit has its own tag, so a deployment changes no pod in place: it replaces each pod with a new one that runs the new image.
+
+The audit has just found that prod matches the code, so the new tag is all that the apply changes, in this order (10.8):
+
+1. The `bootstrap` Job is deleted and created again with watchman's new image, and Terraform waits until it has finished. It checks the folders, the share and the webhook registration. If it fails, the apply stops and no service is touched.
+2. librarian, then observer, then watchman, one at a time. Each is a rolling update with `maxSurge: 1` and `maxUnavailable: 0`: the new pod starts next to the old one, and the old one is stopped once the new one is ready. Terraform waits for each rollout to finish before it starts the next.
+
+Section 10.8 describes what keeps the requests from failing meanwhile (the readiness probe, the 5 seconds that an old pod keeps serving, the grace periods), and [`terraform/rollout-check.sh`](terraform/rollout-check.sh) counts the failed requests during a rollout. Two limits: a request that takes longer than its pod's grace period is cut, and the script counts requests that come through the Ingress.
+
+**After the apply** the job checks the result twice. It runs the audit's plan again with the new tag, which must exit with 0. And it reads the three Deployments through the cluster's API: each must run the new image with its replica ready. The runner can't open the platform's address (12.3), so it sends no request to the services themselves. The job's summary lists the three Deployments with their image tag and ready replicas.
+
+**Every merge starts a deployment,** also one that changes no service. CI publishes images with a new tag for every commit on `main`, so each deployment runs `bootstrap` again and restarts the three services, one at a time.
+
+**A deployment changes only the images.** The account may patch the three Deployments and replace the `bootstrap` Job (10.13), and a commit that changes anything else in `terraform/` doesn't get this far: the audit stops the run until the change is applied from the laptop (12.4). The apply takes the lock of prod's state, like the audit, and waits up to 5 minutes for it.
+
+**If a deployment stops halfway,** the job fails and prod keeps serving: a service whose new pod never became ready still has its old pod, and the services after it were not touched. Prod may then run old and new images side by side. "Re-run failed jobs" on that run runs `deploy` again with the same tag and finishes the deployment, and so does an apply from the laptop with either tag (10.6). Until then, the audit of the next run stops on the mix: it plans with the tag of watchman, which is the last to change, and finds `bootstrap` or another service on the new one.
+
+**A re-run deploys its own commit.** When only `deploy` runs again, GitHub keeps the results of `trigger` and `audit` from the earlier attempt, so `main` is not looked at again: the job deploys the commit of its run, also when `main` has moved on. Running the `deploy` job of an older run again therefore puts that commit's images back, and the later audits accept them, because they plan with the tag that prod runs.
 
 ---
 
@@ -1842,7 +1881,7 @@ Everything that the CD workflow is given is a secret of the `prod` environment a
 
 Only `K8S_TOKEN` is a credential, and it only works from inside the tailnet. It is made by hand with `kubectl create token`, lasts 60 days and is replaced by hand. There is no SSH key, the cluster's admin key never leaves the laptop, and Tailscale needs no key (12.3). The repository holds none of these values: the scans of 10.5 find nothing.
 
-**The platform's own passwords are not among them.** Terraform needs the 14 values of `secrets` (10.5) for a plan. Instead of keeping a copy at GitHub, the workflow reads them at each run from the cluster's Secrets, which the account may read (10.13): `kubectl` gets the Secrets `postgres` and `redis` of `alexandria-data` and `nextcloud` and `watchman` of `alexandria`, `jq` builds the object from them, every value is registered as a mask (13.5), and the later steps get the object as the environment variable `TF_VAR_secrets`. So there is no second copy to keep in step with the cluster and no lasting copy at GitHub, and taking the account's token away also takes away GitHub's way to the passwords. The runner still sees them during the run, as it would if they were GitHub secrets. The price is that the audit can't see a change to four of them (12.4).
+**The platform's own passwords are not among them.** Terraform needs the 14 values of `secrets` (10.5) for a plan and for an apply. Instead of keeping a copy at GitHub, the workflow reads them at each run from the cluster's Secrets, which the account may read (10.13): `kubectl` gets the Secrets `postgres` and `redis` of `alexandria-data` and `nextcloud` and `watchman` of `alexandria`, `jq` builds the object from them, every value is registered as a mask (13.5), and the later steps get the object as the environment variable `TF_VAR_secrets`. So there is no second copy to keep in step with the cluster and no lasting copy at GitHub, and taking the account's token away also takes away GitHub's way to the passwords. The runner still sees them during the run, as it would if they were GitHub secrets. The price is that the audit can't see a change to four of them (12.4).
 
 ### 13.3 Least privilege
 
@@ -1850,9 +1889,9 @@ Each credential on the way to the cluster may do only what the workflow needs:
 
 | Where | What the job may do |
 |---|---|
-| At GitHub | The workflow's token has no permissions unless a job asks for them. `audit` asks for `contents: read`, for the checkout, and `id-token: write`, for the identity token that Tailscale checks. `trigger` asks for none |
+| At GitHub | The workflow's token has no permissions unless a job asks for them. `audit` and `deploy` ask for `contents: read`, for the checkout, and `id-token: write`, for the identity token that Tailscale checks. `trigger` asks for none |
 | On the tailnet | The runner is a temporary device with the tag `tag:ci`: it may open the cluster's API port and nothing else, and it is gone when the job ends (12.3) |
-| On the cluster | The ServiceAccount `deployer` may read what Terraform manages in prod's two namespaces, write prod's state and take its lock, patch the Deployments of the three services, and delete and create the `bootstrap` Job (10.13). The audit uses the reads and the lock |
+| On the cluster | The ServiceAccount `deployer` may read what Terraform manages in prod's two namespaces, write prod's state and take its lock, patch the Deployments of the three services, and delete and create the `bootstrap` Job (10.13). The audit uses the reads and the lock. The deployment also writes the state, patches the three Deployments and replaces the Job |
 
 Issue #16 asks for an account restricted to the application namespaces. This one has two additions, each for a reason (10.13): the namespace of Terraform's state, where the plan reads the state and takes the lock, and two reads outside any namespace, the list of resource definitions and prod's ProxyClass.
 
@@ -1876,7 +1915,7 @@ A pull request from a fork can't get a job with access to the cluster:
 
 The repository is public, and so are the logs of its workflows. The CD workflow handles names and values that have to stay out of them: the tailnet's name, the Pi's address on it, the account's token and the platform's passwords.
 
-- **Terraform's output never goes to the log.** Each command writes to a file on the runner, which is deleted afterwards. The log gets the lines that hold no values: the plan's summary line, the address of each object that differs and, when Terraform fails, its error messages. A lock error names the user and the machine that hold the lock, and that line is left out. No plan file is saved and nothing is uploaded as an artifact.
+- **Terraform's output never goes to the log.** Each command writes to a file on the runner, which is deleted afterwards. The log gets the lines that hold no values: the summary lines of the plan and of the apply, the address of each object that differs or changes and, when Terraform fails, its error messages. After a deployment the job also prints the image tag and the ready replicas of the three Deployments, and the images are public (9.3). A lock error names the user and the machine that hold the lock, and that line is left out. No plan file is saved and nothing is uploaded as an artifact.
 - **The values reach Terraform through environment variables** (`TF_VAR_...`), never through a file of variables, so an error message has no file line to quote. `secrets` and `tailnet_domain` are sensitive variables, which Terraform hides in a plan (10.5).
 - **Masks.** GitHub replaces the value of a secret with `***` wherever it appears in a log, and the six secrets are masked that way. The steps register more values as masks before anything could print them: the API's address without its scheme and its host alone, which is how a connection error prints it, each of the platform's 14 values, and the object that holds them.
 - **The step that reads the passwords prints none of them.** `kubectl`'s output goes straight into `jq`, no value is ever on a command line, `jq`'s error messages are discarded because they can quote its input, and a failure prints a fixed message. When the cluster refuses a request, `kubectl`'s own error is printed too: it names the Secret and holds nothing of its content.
