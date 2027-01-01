@@ -30,7 +30,7 @@ The project follows a **trunk-based workflow with short-lived feature branches**
 - PRs are merged with **squash merge**, so each PR becomes one Conventional Commit on `main`.
 - A PR must reference the user story it implements (`Closes #<n>`).
 - The CI workflow must be green before merging. Its `ci-ok` job fails unless every other job passed (see [README section 9](README.md#9-continuous-integration)).
-- A merge to `main` is audited. CI runs again on `main` and, when it passes, the CD workflow runs `terraform plan -detailed-exitcode` on prod and fails if the cluster differs from the code of the merged commit (see [README section 12](README.md#12-continuous-deployment)). A change to the Terraform code is therefore applied to prod right after its merge.
+- A merge to `main` is deployed. CI runs again on `main` and publishes the commit's images. When it passes, the CD workflow audits prod (`terraform plan -detailed-exitcode`, which stops the run if the cluster differs from the code of the merged commit) and then deploys those images with a rolling update (see [README section 12](README.md#12-continuous-deployment)). It deploys images only, so a change to the Terraform code is applied to prod from the laptop right after its merge: the audit stops the deployment until then.
 
 Repository settings (*Settings → Rules → Rulesets* for `main`): require a pull request before merging, require the `ci-ok` status check to pass, block force pushes, and allow only squash merges.
 
@@ -98,7 +98,12 @@ terraform -chdir=terraform/deployer validate
 
 `init -backend=false` and `validate` need no access to the cluster. Each environment is validated on its own because the code refuses Terraform's `default` workspace. The Tailscale operator and the deployer's account have their own roots, `terraform/operator` and `terraform/deployer`, without workspaces.
 
-**Infrastructure.** `plan` and `apply` need the cluster: the kubeconfig and `terraform/terraform.tfvars`, which are never committed. [README section 10](README.md#10-infrastructure-as-code) describes the cluster, the environments and how a change is tried on the `lab` environment before `prod`.
+**Infrastructure.** `plan` and `apply` need the cluster: the kubeconfig and `terraform/terraform.tfvars`, which are never committed. [README section 10](README.md#10-infrastructure-as-code) describes the cluster, the environments and how a change is tried on the `lab` environment before `prod`. The CD workflow sets the images that prod runs, so a plan or an apply of prod names that tag:
+
+```bash
+image=$(kubectl --context alexandria -n alexandria get deployment watchman -o 'jsonpath={.spec.template.spec.containers[0].image}')
+terraform -chdir=terraform plan -var "image_tag=${image##*:}"
+```
 
 **Tests.** Unit tests need nothing else. Integration tests need PostgreSQL with pgvector and Redis, and the ones in the compose stack are not reachable from the host, so start two throwaway containers on other ports (PostgreSQL needs a few seconds before it accepts connections):
 

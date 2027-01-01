@@ -1,7 +1,8 @@
 # Continuous deployment. After every successful CI run on main it audits prod
 # for drift: terraform plan compares the cluster with the code of the commit
-# that CI tested, and the run fails if anything differs. The audit changes
-# nothing in the cluster.
+# that CI tested, and the run stops if anything differs. If prod matches, it
+# deploys the images that CI published for that commit: terraform apply with
+# their tag, which updates the three services one at a time.
 name: CD
 
 # Nothing else starts it. GitHub always runs main's copy of this file,
@@ -46,9 +47,12 @@ jobs:
     timeout-minutes: 5
     outputs:
       current: ${{ steps.head.outputs.current }}
+      image_tag: ${{ steps.head.outputs.image_tag }}
     steps:
       # If main has moved on since CI tested this commit, the newer commit
-      # gets its own run and this one stops.
+      # gets its own run and this one stops. Otherwise the step also names
+      # the images to deploy: CI published them with the tag "sha-" and the
+      # commit's first 7 characters (docker/metadata-action in ci.yml).
       - name: Compare the tested commit with main's head
         id: head
         env:
@@ -62,14 +66,16 @@ jobs:
           if [[ $main_sha == "$TESTED_SHA" ]]; then
             echo "CI tested $TESTED_SHA, which is main's head"
             echo "current=true" >> "$GITHUB_OUTPUT"
+            echo "image_tag=sha-${TESTED_SHA:0:7}" >> "$GITHUB_OUTPUT"
           else
             echo "CI tested $TESTED_SHA, but main is now at $main_sha: this run stops here"
             echo "current=false" >> "$GITHUB_OUTPUT"
           fi
 
   # The drift audit: terraform plan -detailed-exitcode on prod, as the
-  # deployment account. Exit code 0: prod matches the code. 2: something
-  # differs, and the job fails with the list of those objects. 1: an error.
+  # deployment account. Exit code 0: prod matches the code, and the deployment
+  # follows. 2: something differs, and the job fails with the list of those
+  # objects. 1: an error. It changes nothing in the cluster.
   audit:
     name: audit
     needs: trigger
@@ -107,8 +113,9 @@ jobs:
           terraform-version: ${{ env.TERRAFORM_VERSION }}
 
       # image_tag is a variable, so the plan needs a value for it: the tag
-      # that prod runs, read from watchman's Deployment. With the default of
-      # variables.tf, images applied with another tag would count as drift.
+      # that prod runs, read from watchman's Deployment, which is the last one
+      # a deployment updates. With the default of variables.tf, the images of
+      # the last deployment would count as drift.
       - name: Read the image tag that prod runs
         id: running
         run: |
@@ -157,5 +164,147 @@ jobs:
           esac
           rm -f "$output"
           if (( code != 0 )); then
+            exit 1
+          fi
+
+  # The deployment: terraform apply with the tag of the images that CI
+  # published for this commit. It runs only if the audit passed. The new tag
+  # replaces the bootstrap Job and then updates librarian, observer and
+  # watchman, one at a time, each as a rolling update (services.tf in
+  # terraform/modules/compute). The account may change nothing else in prod.
+  # "Re-run failed jobs" on a run that stopped here runs this job alone, with
+  # the same tag.
+  deploy:
+    name: deploy
+    needs: [trigger, audit]
+    runs-on: ubuntu-26.04
+    # A deployment takes a few minutes. The limit is above Terraform's own
+    # waits put together (the state's lock, the Job, and up to 15 minutes for
+    # librarian and 10 for each of the other two): a job that GitHub stops in
+    # the middle of an apply can leave the state's lock held.
+    timeout-minutes: 90
+    environment: prod
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      # For every Terraform command, as in audit.
+      TF_WORKSPACE: prod
+      TF_IN_AUTOMATION: "1"
+      TF_INPUT: "0"
+      TF_VAR_tailnet_domain: ${{ secrets.TAILNET_DOMAIN }}
+    steps:
+      - name: Check out the commit that CI tested
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+
+      - name: Reach prod's cluster
+        uses: ./.github/actions/prod-cluster
+        with:
+          ts-oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          ts-audience: ${{ secrets.TS_AUDIENCE }}
+          k8s-server: ${{ secrets.K8S_SERVER }}
+          k8s-ca-data: ${{ secrets.K8S_CA_DATA }}
+          k8s-token: ${{ secrets.K8S_TOKEN }}
+          terraform-version: ${{ env.TERRAFORM_VERSION }}
+
+      # As in the audit, Terraform's output stays in a file and is deleted.
+      # The log gets the address of each object that changes, the two summary
+      # lines and, after an error, the error messages.
+      - name: Deploy the new images (terraform apply)
+        env:
+          NEW_TAG: ${{ needs.trigger.outputs.image_tag }}
+        run: |
+          if [[ ! $NEW_TAG =~ ^sha-[0-9a-f]{7}$ ]]; then
+            echo "::error::The trigger job gave no image tag"
+            exit 1
+          fi
+          echo "Deploying the images $NEW_TAG"
+          output="$RUNNER_TEMP/terraform-apply.txt"
+          code=0
+          terraform -chdir=terraform apply -auto-approve -input=false -no-color -lock-timeout=5m \
+            -var "image_tag=$NEW_TAG" > "$output" 2>&1 || code=$?
+          grep -E '^No changes|^Plan:|^Apply complete|^  # ' "$output" || true
+          if (( code != 0 )); then
+            if ! sed -n '/^Error/,$p' "$output" | grep -v '^ *Who:'; then
+              echo "terraform apply failed without an error message"
+            fi
+            echo "::error::The deployment of $NEW_TAG did not finish: prod may run old and new images side by side"
+          fi
+          rm -f "$output"
+          if (( code != 0 )); then
+            exit 1
+          fi
+
+      # The same plan as the audit's, now with the new tag: the cluster must
+      # match the code again.
+      - name: Check that prod matches the code again (terraform plan)
+        env:
+          NEW_TAG: ${{ needs.trigger.outputs.image_tag }}
+        run: |
+          output="$RUNNER_TEMP/terraform-plan.txt"
+          code=0
+          terraform -chdir=terraform plan -detailed-exitcode -input=false -no-color -lock-timeout=5m \
+            -var "image_tag=$NEW_TAG" > "$output" 2>&1 || code=$?
+          case "$code" in
+            0)
+              grep -E '^No changes|^Plan:|^  # ' "$output" || true
+              ;;
+            2)
+              grep -E '^Plan:|^  # ' "$output" || true
+              echo "::error::After the deployment, prod still differs from the code. The log lists the objects"
+              ;;
+            *)
+              if ! sed -n '/^Error/,$p' "$output" | grep -v '^ *Who:'; then
+                echo "terraform plan failed without an error message"
+              fi
+              ;;
+          esac
+          rm -f "$output"
+          if (( code != 0 )); then
+            exit 1
+          fi
+
+      # The runner can't open the platform's address, so the result is read
+      # through the cluster's API, one Deployment at a time: the account may
+      # get them, and may not list them. Each must run the new image with its
+      # replica ready.
+      - name: Show what prod runs
+        env:
+          NEW_TAG: ${{ needs.trigger.outputs.image_tag }}
+          TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          rows=""
+          wrong=0
+          for name in librarian observer watchman; do
+            status=$(kubectl --context alexandria -n alexandria get deployment "$name" -o json |
+              jq -r '[
+                (.spec.template.spec.containers[0].image | sub("^.*:"; "")),
+                (.status.updatedReplicas // 0),
+                (.status.readyReplicas // 0),
+                .spec.replicas
+              ] | join(" ")')
+            read -r tag updated ready replicas <<< "$status"
+            echo "$name runs $tag, $ready of $replicas ready"
+            rows+="| \`$name\` | \`$tag\` | $ready of $replicas |"$'\n'
+            if [[ $tag != "$NEW_TAG" || $updated != "$replicas" || $ready != "$replicas" ]]; then
+              wrong=1
+            fi
+          done
+          {
+            if (( wrong == 0 )); then
+              echo "Deployed commit \`${TESTED_SHA:0:7}\`: prod runs the images \`$NEW_TAG\`."
+            else
+              echo "Commit \`${TESTED_SHA:0:7}\` is not fully deployed: a Deployment does not run \`$NEW_TAG\` with its replica ready."
+            fi
+            echo
+            echo "| Deployment | Image tag | Ready |"
+            echo "|---|---|---|"
+            printf '%s' "$rows"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if (( wrong != 0 )); then
+            echo "::error::A Deployment does not run $NEW_TAG with its replica ready"
             exit 1
           fi
