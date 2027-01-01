@@ -148,7 +148,7 @@ With the hardware amortised over 3 years, the platform costs about **€65 a yea
 **Impact on each actor:**
 
 - Consumers do not pay per use. observer splits the fixed monthly cost according to the storage each member uses, so members who store more pay a larger share, as they would with the pay-per-use model of a public cloud.
-- As the provider, I pay for the hardware up front and take the risk of a failure (replacement cost and possible data loss, so backups are a priority). The time spent running the platform is not included in the figures above, and it is the main cost of self-hosting.
+- As the provider, I pay for the hardware up front and take the risk of a failure (replacement cost and possible data loss, so backups are a priority, although none is made yet: 14.5). The time spent running the platform is not included in the figures above, and it is the main cost of self-hosting.
 - The broker's services run on the same hardware, so they add no infrastructure cost.
 - The carriers cost nothing extra (the home connection is already paid for and Funnel is free), but they offer no SLA: an outage or the limited upload bandwidth directly affects availability and performance.
 - Automated auditing uses free CI minutes for public repositories.
@@ -2049,5 +2049,6 @@ While Funnel is on, Nextcloud's login page and the services' API face the Intern
 - **A deleted file leaves traces.** Its name, its SHA-256 and the member who submitted it stay in `submissions`, in the event stream and in the logs. Snippets of its text stay in the answers that used it. The file itself stays in a trash bin for at least 30 days.
 - **Most records have no expiry.** The rows of 14.2 that say "No expiry" are kept for as long as the platform exists, and the event stream is never trimmed.
 - **Erasing is manual work.** Today it means deleting in Nextcloud (the files, the trash bin, the account) and then, by hand, the rows of the three databases and the entries of the stream.
+- **No backup is made** of the volumes, the databases or Terraform's state. Everything is on one SSD: if it fails, the data is lost (3.1).
 
 Prod holds demo accounts only, so none of this affects a real person today.
