@@ -950,6 +950,7 @@ The layers of a public cloud have an equivalent on a single K3s node:
 | Public and private subnets | `alexandria` (Nextcloud and the services, which the ingress reaches) and `alexandria-data` (PostgreSQL and Redis, which only the applications reach) |
 | Route tables and gateway | ClusterIP Services and the ingress paths |
 | Security groups, least privilege | NetworkPolicies: everything denied by default, and one policy per workload with exactly the connections it needs (10.7) |
+| IAM role of the deployment workflow | Kubernetes RBAC: the ServiceAccount `deployer` with its Roles and its ClusterRole (10.13) |
 | Compute (IaaS or PaaS running containers) | Deployments and Jobs |
 | Persistence (block storage, database) | `local-path` volumes on the USB SSD, PostgreSQL with pgvector, Redis |
 
@@ -1924,7 +1925,7 @@ Only `K8S_TOKEN` is a credential, and it only works from inside the tailnet. It 
 
 ### 13.3 Least privilege
 
-Each credential on the way to the cluster may do only what the workflow needs:
+Each credential on the way to the cluster may do only what the workflow needs. In a public cloud, the last row of the table would be the IAM policy of the workflow's role. Here it is Kubernetes RBAC, the Roles and the ClusterRole of 10.13:
 
 | Where | What the job may do |
 |---|---|
@@ -1933,6 +1934,21 @@ Each credential on the way to the cluster may do only what the workflow needs:
 | On the cluster | The ServiceAccount `deployer` may read what Terraform manages in prod's two namespaces, write prod's state and take its lock, patch the Deployments of the three services, and delete and create the `bootstrap` Job (10.13). The audit uses the reads and the lock. The deployment also writes the state, patches the three Deployments and replaces the Job |
 
 Issue #16 asks for an account restricted to the application namespaces. This one has two additions, each for a reason (10.13): the namespace of Terraform's state, where the plan reads the state and takes the lock, and two reads outside any namespace, the list of resource definitions and prod's ProxyClass.
+
+**Asking the cluster.** `kubectl auth can-i` tells what an account may do. These are the cluster's answers about the deployment account on 2027-01-02, asked from the laptop with the admin key and `--as=system:serviceaccount:terraform-state:deployer`:
+
+| `kubectl auth can-i` | Answer |
+|---|---|
+| `patch deployment/watchman -n alexandria` | yes |
+| `patch deployment/nextcloud -n alexandria` | no |
+| `patch ingress/alexandria -n alexandria` | no |
+| `create pods --subresource=exec -n alexandria` | no |
+| `create rolebindings.rbac.authorization.k8s.io -n alexandria` | no |
+| `patch deployment/postgres -n alexandria-data` | no |
+| `update secret/tfstate-prod-alexandria -n terraform-state` | yes |
+| `update secret/tfstate-lab-alexandria -n terraform-state` | no |
+| `get secret/operator-oauth -n tailscale` | no |
+| `get secrets -n kube-system` | no |
 
 **What the account sees.** Every password of the platform: they are in the states it can list and in the Secrets it reads, and GitHub's runner sees them at each run. These permissions limit what the account can change. They don't keep the passwords from it.
 
@@ -1944,11 +1960,13 @@ Issue #16 asks for an account restricted to the application namespaces. This one
 
 A pull request from a fork can't get a job with access to the cluster:
 
-- GitHub gives the workflows of a fork's pull request no secrets and no identity token. CI needs neither.
-- The CD workflow never runs a pull request's copy of itself: a `workflow_run` workflow always runs the copy of `cd.yml` on `main` (12.1).
-- The secrets belong to the `prod` environment, so only a job that names it reads them, and Tailscale's credential only accepts that environment's identity token.
+- GitHub gives the workflows of a fork's pull request [no secrets](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflows-in-forked-repositories) and [no write permissions](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#changing-the-permissions-in-a-forked-repository), and so no identity token, which needs `id-token: write`. CI needs neither.
+- The CD workflow never runs a pull request's copy of itself: a [`workflow_run`](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_run) workflow always runs the copy of `cd.yml` on `main` (12.1).
+- The secrets belong to the `prod` environment, so [only a job that names it](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments#environment-secrets) reads them, and Tailscale's credential only accepts that environment's identity token.
 - For the environment's rule, a `workflow_run` job always counts as `main`, whatever started the CI run. So `trigger` checks the CI run itself before any job names the environment: it succeeded, and a push to `main` in this repository started it. `trigger` holds no secret.
 - There is no self-hosted runner (12.3), so no code of a pull request ever runs on the Pi or in the home network.
+
+The [runs of the workflow](https://github.com/feglez/AlexandrIA/actions/workflows/cd.yml) up to 2027-01-02 agree with this: a push to `main` started the CI run behind each of them, and no CI run of a pull request started one. All the pull requests so far came from branches of this repository. Nobody has opened one from a fork, so that case rests on GitHub's rules above and on the checks of `trigger`.
 
 ### 13.5 Public logs
 
