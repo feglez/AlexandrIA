@@ -2095,7 +2095,7 @@ $ curl -sv --resolve "$host:443:$address" "https://$host/status.php"
 
 The certificate that the public address presented is the one that the proxy presents inside the tailnet: both were read with `openssl s_client` and their fingerprints are equal. The proxy generates that certificate's private key and keeps it, and Tailscale's [page on HTTPS](https://tailscale.com/kb/1153/enabling-https) says of the keys that "Tailscale never sees them". So a visitor's TLS connection ends at the proxy, inside the cluster, and the relay in between carries bytes that it can't read.
 
-Public DNS kept its records after the window. They point at Tailscale's relay servers, which pass nothing on to the proxy while Funnel is off: an hour later, the same request to each of the three addresses still got no answer.
+Public DNS kept its records after the window. They point at Tailscale's relay servers, which pass nothing on to the proxy while Funnel is off: an hour later, the same request to each of the three addresses still got no answer. By the next morning the records were gone, without anything being done about them.
 
 While Funnel is on, Nextcloud's login page and the services' API face the Internet, so it stays off unless a check needs it.
 
