@@ -1,6 +1,7 @@
 # AlexandrIA - a curated private cloud library
 
 [![CI](https://github.com/feglez/AlexandrIA/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/feglez/AlexandrIA/actions/workflows/ci.yml)
+[![CD](https://github.com/feglez/AlexandrIA/actions/workflows/cd.yml/badge.svg?branch=main)](https://github.com/feglez/AlexandrIA/actions/workflows/cd.yml)
 
 > Cloud-native business layer on top of a self-hosted **Nextcloud**, running on a **Raspberry Pi 4** as an on-premises private cloud (K3s).
 >
@@ -1849,6 +1850,43 @@ Section 10.8 describes what keeps the requests from failing meanwhile (the readi
 
 **A re-run deploys its own commit.** When only `deploy` runs again, GitHub keeps the results of `trigger` and `audit` from the earlier attempt, so `main` is not looked at again: the job deploys the commit of its run, also when `main` has moved on. Running the `deploy` job of an older run again therefore puts that commit's images back, and the later audits accept them, because they plan with the tag that prod runs.
 
+### 12.6 Evidence
+
+Two runs show the two results of the audit. GitHub's times below are in UTC, and the ones that `rollout-check.sh` prints are the laptop's, one hour ahead.
+
+**The first deployment.** [Run 53145834668](https://github.com/feglez/AlexandrIA/actions/runs/53145834668), on 2027-01-01, started by itself when CI had passed on the merge of [#45](https://github.com/feglez/AlexandrIA/pull/45), the pull request that added the `deploy` job. The audit found no drift, and `deploy` replaced the images that prod ran with `sha-15bdb9b` in about 4 minutes, from 13:35 to 13:39. The laptop counted the failed requests meanwhile, from a few minutes before the job until a few minutes after it:
+
+```console
+$ terraform/rollout-check.sh alexandria 900
+14:31:58  started, for 900 seconds
+14:47:39  stopped
+watchman     5492 requests     0 failed
+librarian    5563 requests     0 failed
+observer     5676 requests     0 failed
+```
+
+(By the clock, the loop ran for a little longer than the 900 seconds it was given.)
+
+**A run stopped by drift.** On 2027-01-02, before the merge of [#46](https://github.com/feglez/AlexandrIA/pull/46), observer was scaled to two replicas by hand:
+
+```bash
+kubectl --context alexandria -n alexandria scale deployment observer --replicas=2
+```
+
+Once CI had passed on the merge, [run 53280878077](https://github.com/feglez/AlexandrIA/actions/runs/53280878077) started. It has two attempts:
+
+1. In [the first attempt](https://github.com/feglez/AlexandrIA/actions/runs/53280878077/attempts/1), `audit` failed and `deploy` was skipped, so prod kept its images. The log names the object that differs:
+
+   ```
+     # module.compute.kubernetes_deployment_v1.observer will be updated in-place
+   Plan: 0 to add, 1 to change, 0 to destroy.
+   Error: Drift: prod differs from the code. The log and the job summary list the objects
+   ```
+
+2. `terraform apply` from the laptop, with the tag that prod ran (10.6), changed that one object and put observer back to one replica. Then "Re-run failed jobs" started [the second attempt](https://github.com/feglez/AlexandrIA/actions/runs/53280878077/attempts/2): `audit` passed and `deploy` rolled out `sha-047a4cf`. `rollout-check.sh` ran during this attempt too, and none of its 11061 requests failed.
+
+**All the runs.** The [Actions tab](https://github.com/feglez/AlexandrIA/actions/workflows/cd.yml) lists every run of the workflow. GitHub also keeps a [list of the deployments](https://github.com/feglez/AlexandrIA/deployments/prod) to the `prod` environment, which only opens with a GitHub account. It counts every job that names the environment, so it holds the audits too, the one that failed included: a run that gets to the end adds two entries, one for `audit` and one for `deploy`.
+
 ---
 
 ## 13. Security: secrets and least privilege
@@ -2002,7 +2040,7 @@ No outside service stores the members' files, the databases, the questions or th
 |---|---|---|---|
 | **Tailscale** | The private network between the members' devices and the cluster (10.10), the deployment workflow's way in (12.3) and, only while it is on, Funnel (14.4) | Its coordination server knows every device of the tailnet: by its [privacy policy](https://tailscale.com/privacy-policy), the device's name, operating system, host name, IP address and public key, and by its [security page](https://tailscale.com/security), which devices connect to which, "including public IP addresses". It also has the e-mail address of the tailnet's account. It can't read the traffic: the same page says "Tailscale does not (and cannot) inspect your traffic", and when two devices can't connect directly, a [relay](https://tailscale.com/kb/1232/derp-servers) "blindly forwards already-encrypted traffic". Tailscale's software also [sends its own logs](https://tailscale.com/kb/1011/log-mesh-traffic) to Tailscale unless it is told not to: the operator and the proxies are, with `TS_NO_LOGS_NO_SUPPORT` (10.10) | "Canada, Germany, the United States and the United Kingdom", by its privacy policy, which relies on standard contractual clauses for transfers from the EU to the US. Its [list of subprocessors](https://tailscale.com/dpa-subprocessors) places the relays' hosts in the United States and the European Economic Area |
 | **Let's Encrypt** | The certificate of the platform's address, which the ingress proxy requests by itself (10.10) | The host name, and the address that the request comes from, which is the home line's: its [privacy policy](https://letsencrypt.org/privacy/) lists the IP addresses of the requests and full logs of them, kept for at least two years. It publishes every certificate in the public [Certificate Transparency logs](https://letsencrypt.org/docs/ct-logs/), so the name `<name>.<tailnet>.ts.net` is public. It never has the private key ([FAQ](https://letsencrypt.org/docs/faq/)) | In the "jurisdictions where we and our service providers store or process data, including the United States", by its privacy policy. It is a service of the Internet Security Research Group, of California |
-| **GitHub** | The repository, the runners of CI and of the deployment workflow (sections 9 and 12), the secrets of the `prod` environment, and the registry that the Pi pulls the three services' images from (9.3) | The code, which is public and holds no personal data. The runner of a deployment reads Terraform's state and the platform's passwords at each run, and as a device of the tailnet it learns about the Pi what any device that may reach it learns: its name and the addresses it answers at, the home line's among them. Each runner is [a new virtual machine](https://docs.github.com/en/actions/concepts/runners/github-hosted-runners). The six secrets are [encrypted before they reach GitHub](https://docs.github.com/en/actions/concepts/security/secrets), which decrypts them for the job. Anyone with a GitHub account can [read the runs' logs](https://docs.github.com/en/actions/how-tos/monitor-workflows/use-workflow-run-logs), and the workflows keep names, addresses and passwords out of them. When the Pi pulls an image, [without an account](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry), the registry sees the home line's address | By its [privacy statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement), "in a variety of locations, including your local region, the United States", with standard contractual clauses and the EU-U.S. Data Privacy Framework for the transfers. The runners are virtual machines at Microsoft Azure or Amazon Web Services, and its page names no region |
+| **GitHub** | The repository, the runners of CI and of the deployment workflow (sections 9 and 12), the secrets of the `prod` environment, and the registry that the Pi pulls the three services' images from (9.3) | The code, which is public and holds no personal data. The runner of a deployment reads Terraform's state and the platform's passwords at each run, and as a device of the tailnet it learns about the Pi what any device that may reach it learns: its name and the addresses it answers at, the home line's among them. Each runner is [a new virtual machine](https://docs.github.com/en/actions/concepts/runners/github-hosted-runners). The six secrets (13.2) are [encrypted before they reach GitHub](https://docs.github.com/en/actions/concepts/security/secrets), which decrypts them for the job. Anyone with a GitHub account can [read the runs' logs](https://docs.github.com/en/actions/how-tos/monitor-workflows/use-workflow-run-logs), and the workflows keep names, addresses and passwords out of them (13.5). When the Pi pulls an image, [without an account](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry), the registry sees the home line's address | By its [privacy statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement), "in a variety of locations, including your local region, the United States", with standard contractual clauses and the EU-U.S. Data Privacy Framework for the transfers. The runners are virtual machines at Microsoft Azure or Amazon Web Services, and its page names no region |
 | **Docker Hub** | The images of Nextcloud, PostgreSQL, Redis and Ollama, and the busybox of the check scripts, which the Pi pulls without an account | The home line's address and the images it pulls: Docker Hub [limits the pulls](https://docs.docker.com/docker-hub/usage/) of clients without an account by IP address, and Docker's [privacy policy](https://www.docker.com/legal/docker-privacy-policy/) lists the IP address among what it collects | Its services are "based and provided primarily in the U.S.", by its privacy policy, with the Data Privacy Framework and standard contractual clauses for the transfers |
 | **Ollama** | The language model, which the `ollama` pod downloads once, when the `ollama-pull` Job asks for it (10.8) | The home line's address and the model: its [privacy policy](https://ollama.com/privacy) lists the IP address and "Model download metadata". By Ollama's [FAQ](https://docs.ollama.com/faq), the questions and the passages that librarian sends to the model stay in the pod: "Ollama runs locally. We don't see your prompts or data when you run locally." The network policies don't enforce it, because the `ollama` pod keeps its way out to the Internet on port 443 after the download (10.7) | "Data may be transferred to and processed in the United States" |
 | **Hugging Face** | The embedding model, which is downloaded when CI builds librarian's image (8.6) | GitHub's runner, and never the Pi or a member: the image holds the model and runs with `HF_HUB_OFFLINE=1` | "The Company and its servers are located in the United States", by its [privacy policy](https://huggingface.co/privacy), whose list of providers also names hosts in France |
