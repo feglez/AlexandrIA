@@ -5,7 +5,7 @@
 
 > Cloud-native business layer on top of a self-hosted **Nextcloud**, running on a **Raspberry Pi 4** as an on-premises private cloud (K3s).
 >
-> Lab project for *Cloud Computing: Fundamentals and Infrastructures* (2026-27). **Current status: Hito 3 - infrastructure as code and the reconciler pattern.** The platform runs on the Raspberry Pi's K3s cluster, provisioned with Terraform (section 10), and section 11 shows Terraform finding and undoing changes made by hand.
+> Lab project for *Cloud Computing: Fundamentals and Infrastructures* (2026-27). **Current status: Hito 4 - continuous deployment, drift audit, least privilege and GDPR.** The platform runs on the Raspberry Pi's K3s cluster, provisioned with Terraform (section 10). Each merge to `main` that passes CI is deployed to it after a drift audit (section 12), by an account limited to what a deployment needs (section 13). Section 14 says where the personal data is and what the outside services see.
 
 ## Table of contents
 
@@ -680,10 +680,10 @@ Only months that are over (UTC) have a report: the current month or a later one 
 ## 6. Engineering workflow
 
 - **Branching:** trunk-based with short-lived feature branches (`feat/...`, `fix/...`, `docs/...`, `build/...`, `ci/...`), squash-merged into a protected `main` through pull requests. Details in [CONTRIBUTING.md](CONTRIBUTING.md).
-- **Commits:** [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`, `build:` for images and compose, `ci:` for the workflow), with the service or area as scope (`feat(watchman): ...`, `feat(infra): ...` for the Terraform code).
+- **Commits:** [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`, `build:` for images and compose, `ci:` for the workflows), with the service or area as scope (`feat(watchman): ...`, `feat(infra): ...` for the Terraform code).
 - **Merging:** a pull request can only be merged once the `ci-ok` check of the CI workflow is green (section 9). [PR #24](https://github.com/feglez/AlexandrIA/pull/24) shows it: its lint job failed, the merge button stayed disabled, and it was closed without merging.
 - **Infrastructure changes:** the Terraform code of section 10 changes through pull requests too, and CI checks its format and validates it (9.2). Each change is applied first to the `lab` environment from its branch and checked there: `check-paths.sh`, the change's own checks, and `terraform plan -detailed-exitcode`, which exits with 0 when the cluster matches the code. Then the lab is destroyed. `prod` is applied only from `main`, after the merge (10.6). A change made to the cluster by hand shows up in the next `terraform plan`, and `terraform apply` undoes it (section 11).
-- **Deployment:** after every merge, CI runs again on `main` and publishes the commit's images (9.3). Once it has passed, a second workflow audits prod (`terraform plan -detailed-exitcode`) and stops if the cluster differs from the code. Otherwise it deploys the new images with a rolling update, with no manual step (section 12). The workflow deploys images and nothing else: a merged change to the Terraform code is applied to prod from the laptop, as above, and the audit holds the deployment back until it is.
+- **Deployment:** after every merge, CI runs again on `main` and publishes the commit's images (9.3). Once it has passed, a second workflow audits prod (`terraform plan -detailed-exitcode`) and stops if the cluster differs from the code. Otherwise it deploys the new images with a rolling update, with no manual step (section 12). The workflow deploys images and nothing else: a merged change to the Terraform code is applied to prod from the laptop, as above, and the audit holds the deployment back until it is. Section 12.6 links two real runs: a deployment, and one that the audit stopped.
 - **User stories:** GitHub Issues created from the [user story template](.github/ISSUE_TEMPLATE/user_story.md), labelled `user-story`, with acceptance criteria and a task checklist, and assigned to a milestone per Hito. The initial backlog is in [`docs/backlog/`](docs/backlog).
 - **Pull requests:** [PR template](.github/PULL_REQUEST_TEMPLATE.md) linking the user story it closes.
 
@@ -879,7 +879,7 @@ watchman and observer add about 76 MB of virtualenv to the base image. In librar
 | Push of a tag `v*` | The same, and the images also get the version tags |
 | Manual run (`workflow_dispatch`) | The same as a pull request |
 
-A new push to a pull request cancels the run that was in progress for it. Runs on `main` and on tags are never cancelled, so every commit on `main` gets its images. A run for a push to `main` that passes starts the CD workflow, which deploys the images that the run published (section 12).
+A new push to a pull request cancels the run that was in progress for it. Runs on `main` and on tags are never cancelled, so every commit on `main` gets its images. A run for a push to `main` that passes starts the CD workflow, which audits prod for drift and, if prod matches the code, deploys the images that the run published (section 12).
 
 ### 9.2 Jobs
 
@@ -909,7 +909,7 @@ The tools have the same pinned versions as in [CONTRIBUTING.md](CONTRIBUTING.md#
 | `sha-<first 7 characters of the commit>` | Every commit on `main` and every version tag | `sha-1a2b3c4` |
 | `X.Y.Z` and `X.Y` | A tag `vX.Y.Z` | `0.2.0` and `0.2` |
 
-There is no `latest` tag, so whoever runs an image always names the commit or the version. Each tag is a multi-arch manifest for `linux/amd64` and `linux/arm64`: `docker pull` downloads the right image on a PC and on the Raspberry Pi. The images carry the OCI labels generated by `docker/metadata-action` (source repository, revision and version), which link each package to this repository.
+There is no `latest` tag, so whoever runs an image always names the commit or the version. Prod runs the `sha-` tag of the last commit that was deployed (12.5). Each tag is a multi-arch manifest for `linux/amd64` and `linux/arm64`: `docker pull` downloads the right image on a PC and on the Raspberry Pi. The images carry the OCI labels generated by `docker/metadata-action` (source repository, revision and version), which link each package to this repository.
 
 To run the local environment with published images instead of building them, set `IMAGE_TAG` in `.env` to one of these tags and run `docker compose pull` (7.5).
 
