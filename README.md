@@ -21,6 +21,7 @@
 11. [Reconciler pattern: a drift experiment](#11-reconciler-pattern-a-drift-experiment)
 12. [Continuous deployment](#12-continuous-deployment)
 13. [Security: secrets and least privilege](#13-security-secrets-and-least-privilege)
+14. [Data protection (GDPR)](#14-data-protection-gdpr)
 
 ---
 
@@ -147,7 +148,7 @@ With the hardware amortised over 3 years, the platform costs about **€65 a yea
 **Impact on each actor:**
 
 - Consumers do not pay per use. observer splits the fixed monthly cost according to the storage each member uses, so members who store more pay a larger share, as they would with the pay-per-use model of a public cloud.
-- As the provider, I pay for the hardware up front and take the risk of a failure (replacement cost and possible data loss, so backups are a priority). The time spent running the platform is not included in the figures above, and it is the main cost of self-hosting.
+- As the provider, I pay for the hardware up front and take the risk of a failure (replacement cost and possible data loss, so backups are a priority, although none is made yet: 14.5). The time spent running the platform is not included in the figures above, and it is the main cost of self-hosting.
 - The broker's services run on the same hardware, so they add no infrastructure cost.
 - The carriers cost nothing extra (the home connection is already paid for and Funnel is free), but they offer no SLA: an outage or the limited upload bandwidth directly affects availability and performance.
 - Automated auditing uses free CI minutes for public repositories.
@@ -1923,3 +1924,131 @@ The repository is public, and so are the logs of its workflows. The CD workflow 
 - **Never in any step:** `terraform show`, `terraform output`, `terraform state`, `tailscale status`, `tailscale ping`, `set -x`, `TF_LOG`, or a `kubectl get secret` whose output could reach the log.
 
 A mask only hides the exact value, and no part or other form of it, which is why the steps avoid printing in the first place. If something got through anyway, the run's logs can be deleted from its page ("Delete all logs"), and a secret that was shown is replaced.
+
+---
+
+## 14. Data protection (GDPR)
+
+AlexandrIA is a private cloud so that a household's documents stay on hardware that it controls (1.1). This section shows where the data is stored, lists the personal data that each component keeps, what for and for how long, names every outside service that the platform touches, with what it can see and where it processes it, shows that the public address is encrypted up to the cluster, and says what is not done. Prod holds the three demo accounts and test files, so no real person's data is on it today: the inventory describes what the platform keeps about any member.
+
+### 14.1 Where the data lives
+
+Everything that the platform stores is on the Raspberry Pi of 10.1, which is in my home, in Spain:
+
+- **The volumes.** The five PersistentVolumeClaims of 10.8 are `local-path` volumes: folders on the Pi's USB SSD, each tied to the node that holds it.
+- **The cluster's own objects.** The Secrets with the platform's passwords (10.5) and Terraform's state (10.4) are objects of the cluster, which K3s keeps in its datastore on the same Pi.
+- **The logs.** What the containers print goes to files on the node (14.2).
+
+The cluster has one node, so no pod and no volume can be anywhere else. On prod, with the node's name replaced by `<node>`:
+
+```console
+$ terraform -chdir=terraform output persistent_volume_claims
+{
+  "nextcloud-data" = "alexandria"
+  "nextcloud-html" = "alexandria"
+  "ollama-models" = "alexandria"
+  "postgres-data" = "alexandria-data"
+  "redis-data" = "alexandria-data"
+}
+$ kubectl --context alexandria get nodes --no-headers | wc -l
+1
+$ kubectl --context alexandria get pv --sort-by=.spec.claimRef.name -o custom-columns='CLAIM:.spec.claimRef.name,NAMESPACE:.spec.claimRef.namespace,STORAGECLASS:.spec.storageClassName,CAPACITY:.spec.capacity.storage,STATUS:.status.phase,NODE:.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].values[0]'
+CLAIM            NAMESPACE         STORAGECLASS   CAPACITY   STATUS   NODE
+nextcloud-data   alexandria        local-path     50Gi       Bound    <node>
+nextcloud-html   alexandria        local-path     5Gi        Bound    <node>
+ollama-models    alexandria        local-path     10Gi       Bound    <node>
+postgres-data    alexandria-data   local-path     10Gi       Bound    <node>
+redis-data       alexandria-data   local-path     1Gi        Bound    <node>
+```
+
+| Volume | What it holds |
+|---|---|
+| `nextcloud-data` | The members' files: their personal folders, and the library, the quarantine and the trash bin of the service account |
+| `nextcloud-html` | Nextcloud's code and its configuration file |
+| `postgres-data` | Nextcloud's database (accounts, groups, shares, notifications) and one database for each service (14.2) |
+| `redis-data` | Nextcloud's sessions and cache, the services' login cache and the event stream |
+| `ollama-models` | The language model, which holds no personal data |
+
+**Jurisdiction.** The [GDPR](https://eur-lex.europa.eu/eli/reg/2016/679/oj) applies to the processing of personal data "in the context of the activities of an establishment of a controller or a processor in the Union" (article 3(1)). I decide what the platform stores and what for, which is how article 4(7) defines a controller ("determines the purposes and means of the processing of personal data"). I live in Spain, and the data is stored and processed on a machine in Spain. No provider hosts it, so there is no region to choose, and the stored data is not transferred to any other country. What the outside services see is in 14.3.
+
+Article 2(2)(c) leaves out the processing of personal data "by a natural person in the course of a purely personal or household activity", which recital 18 describes as one "with no connection to a professional or commercial activity". The same recital adds that the Regulation "applies to controllers or processors which provide the means for processing personal data for such personal or household activities". The platform is made for that kind of use: the documents of one household, kept at home by one of its members, with nothing sold. Whether that exception covers a given household is a legal question that this README does not answer, so the rest of the section is written as if the Regulation applied in full.
+
+### 14.2 Personal data per component
+
+| Where | Personal data | What for | Kept |
+|---|---|---|---|
+| Nextcloud: its database and the `nextcloud-data` volume | The accounts (user name, display name, groups, and the password as an Argon2 hash), the members' personal files, the library's files, and the notifications that watchman sends (file name, curator, reason) | Storage and identity: the services check the user name and password of every request with Nextcloud | Until a member or an administrator deletes it in Nextcloud. A deleted file goes to a trash bin first (below) |
+| watchman: `submissions`, `status_history` | The member who submitted, the file's name, note, size, type and SHA-256, its paths, the result of each check, and every change of status with who made it and the reason | The curation workflow and its history, which members and curators read (5.2) | No expiry. Rejecting or withdrawing a submission deletes its file and keeps the record |
+| watchman: `library_files` | The path, SHA-256 and size of each published file, and the member who submitted it | Finding duplicates, and knowing whose file it was when it is removed | Until the file leaves the library, which Nextcloud's webhook tells watchman (4.3) |
+| watchman: `policies` | The curator who saved each version of the moderation policy | Knowing which rules a submission was checked with | No expiry |
+| librarian: `documents`, `chunks` | The path and SHA-256 of each file of the library, and its text, split into passages with their embeddings | Search and answers (5.3) | Until the file leaves the library: at its event, or when librarian next compares its index with the library, every 15 minutes |
+| librarian: `questions` | The member, the question, the answer and its sources, with a snippet of each passage | The answer is written later and read by the member who asked | No expiry |
+| librarian: `reindex_jobs` | The curator who asked for a re-index | Following the job | No expiry |
+| observer: `usage_events`, `usage_totals` | For each member, every counted event (type, bytes, time) and the totals of each month: bytes contributed, submissions, searches and questions | Usage, quotas and the cost-split report (5.4) | No expiry |
+| observer: `quotas`, `storage_snapshots` | Each member's quota with the curator who set it, and the personal storage that the member used at each reading | The same | No expiry |
+| Redis: the services' login cache | Key: a SHA-256 of the user name and the password. Value: the user name, display name and groups | Not asking Nextcloud again for every request | 5 minutes |
+| Redis: the event stream `alexandria.events` | The events of 4.3: members, curators, file names, paths, SHA-256 and the reasons of the decisions. Never the text of a search or of a question | Telling librarian and observer what happened | No expiry: the stream is never trimmed |
+| Redis: Nextcloud's sessions and cache | The sessions of the members who are logged in, and cached names | Nextcloud's own working | Each key expires, after minutes or days |
+| The containers' logs | A line for every request, with its path and query string: librarian's log has the text of every search (`GET /api/v1/search?q=...`), and the ids of submissions and questions are in the paths. A question's text travels in the request's body and is not logged. The services also log their calls to Nextcloud, whose addresses name users and files. The address in a line is a pod's, such as the ingress proxy's, and never the one of a member's device | Diagnosing a failure | On the node only. The kubelet keeps at most 5 files of 10 MiB for each container ([Kubernetes' defaults](https://kubernetes.io/docs/concepts/cluster-administration/logging/), unchanged here), and a pod's logs go with the pod, so each deployment starts the three services' logs again |
+| The cluster's Secrets and Terraform's state | The platform's passwords, the demo accounts' among them (10.5) | Creating the platform and deploying to it | As long as the cluster |
+
+**Deleted files.** Section 5.2 says that the quarantined file of a rejected or withdrawn submission is deleted. watchman deletes it over WebDAV, and Nextcloud moves what is deleted that way to the trash bin of the account that owns it, here the service account's. On the local environment (section 7), after one rejection and one withdrawal, both quarantine folders were in the service account's trash bin with their files, and the rejected file could still be read there. Neither compose nor Terraform sets Nextcloud's `trashbin_retention_obligation`, so its default, `auto`, applies, on prod too: a deleted file is [kept for at least 30 days](https://docs.nextcloud.com/server/35/admin_manual/configuration_files/trashbin_configuration.html), and after that Nextcloud removes it when it needs the space, so it can stay longer. The same goes for a file of the library that is deleted in Nextcloud.
+
+### 14.3 Outside services
+
+No outside service stores the members' files, the databases, the questions or the answers. Some of them see something else, because the platform is reached through them or downloads from them. What each one can see follows from how the platform uses it. What it collects and where it processes it is taken from its own pages, linked in each row and read on 2027-01-01.
+
+| Service | Used for | What it can see | Where it processes it |
+|---|---|---|---|
+| **Tailscale** | The private network between the members' devices and the cluster (10.10), the deployment workflow's way in (12.3) and, only while it is on, Funnel (14.4) | Its coordination server knows every device of the tailnet: by its [privacy policy](https://tailscale.com/privacy-policy), the device's name, operating system, host name, IP address and public key, and by its [security page](https://tailscale.com/security), which devices connect to which, "including public IP addresses". It also has the e-mail address of the tailnet's account. It can't read the traffic: the same page says "Tailscale does not (and cannot) inspect your traffic", and when two devices can't connect directly, a [relay](https://tailscale.com/kb/1232/derp-servers) "blindly forwards already-encrypted traffic". Tailscale's software also [sends its own logs](https://tailscale.com/kb/1011/log-mesh-traffic) to Tailscale unless it is told not to: the operator and the proxies are, with `TS_NO_LOGS_NO_SUPPORT` (10.10) | "Canada, Germany, the United States and the United Kingdom", by its privacy policy, which relies on standard contractual clauses for transfers from the EU to the US. Its [list of subprocessors](https://tailscale.com/dpa-subprocessors) places the relays' hosts in the United States and the European Economic Area |
+| **Let's Encrypt** | The certificate of the platform's address, which the ingress proxy requests by itself (10.10) | The host name, and the address that the request comes from, which is the home line's: its [privacy policy](https://letsencrypt.org/privacy/) lists the IP addresses of the requests and full logs of them, kept for at least two years. It publishes every certificate in the public [Certificate Transparency logs](https://letsencrypt.org/docs/ct-logs/), so the name `<name>.<tailnet>.ts.net` is public. It never has the private key ([FAQ](https://letsencrypt.org/docs/faq/)) | In the "jurisdictions where we and our service providers store or process data, including the United States", by its privacy policy. It is a service of the Internet Security Research Group, of California |
+| **GitHub** | The repository, the runners of CI and of the deployment workflow (sections 9 and 12), the secrets of the `prod` environment, and the registry that the Pi pulls the three services' images from (9.3) | The code, which is public and holds no personal data. The runner of a deployment reads Terraform's state and the platform's passwords at each run, and as a device of the tailnet it learns about the Pi what any device that may reach it learns: its name and the addresses it answers at, the home line's among them. Each runner is [a new virtual machine](https://docs.github.com/en/actions/concepts/runners/github-hosted-runners). The six secrets are [encrypted before they reach GitHub](https://docs.github.com/en/actions/concepts/security/secrets), which decrypts them for the job. Anyone with a GitHub account can [read the runs' logs](https://docs.github.com/en/actions/how-tos/monitor-workflows/use-workflow-run-logs), and the workflows keep names, addresses and passwords out of them. When the Pi pulls an image, [without an account](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry), the registry sees the home line's address | By its [privacy statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement), "in a variety of locations, including your local region, the United States", with standard contractual clauses and the EU-U.S. Data Privacy Framework for the transfers. The runners are virtual machines at Microsoft Azure or Amazon Web Services, and its page names no region |
+| **Docker Hub** | The images of Nextcloud, PostgreSQL, Redis and Ollama, and the busybox of the check scripts, which the Pi pulls without an account | The home line's address and the images it pulls: Docker Hub [limits the pulls](https://docs.docker.com/docker-hub/usage/) of clients without an account by IP address, and Docker's [privacy policy](https://www.docker.com/legal/docker-privacy-policy/) lists the IP address among what it collects | Its services are "based and provided primarily in the U.S.", by its privacy policy, with the Data Privacy Framework and standard contractual clauses for the transfers |
+| **Ollama** | The language model, which the `ollama` pod downloads once, when the `ollama-pull` Job asks for it (10.8) | The home line's address and the model: its [privacy policy](https://ollama.com/privacy) lists the IP address and "Model download metadata". By Ollama's [FAQ](https://docs.ollama.com/faq), the questions and the passages that librarian sends to the model stay in the pod: "Ollama runs locally. We don't see your prompts or data when you run locally." The network policies don't enforce it, because the `ollama` pod keeps its way out to the Internet on port 443 after the download (10.7) | "Data may be transferred to and processed in the United States" |
+| **Hugging Face** | The embedding model, which is downloaded when CI builds librarian's image (8.6) | GitHub's runner, and never the Pi or a member: the image holds the model and runs with `HF_HUB_OFFLINE=1` | "The Company and its servers are located in the United States", by its [privacy policy](https://huggingface.co/privacy), whose list of providers also names hosts in France |
+| **The home Internet provider** | The Pi's connection | The addresses that the Pi exchanges traffic with, and how much. The traffic itself is encrypted, with WireGuard inside the tailnet and with TLS to the other services of this table | Spain |
+
+Nextcloud and the three services have no way out to the Internet (10.7), so they send nothing to anyone: Nextcloud reaches no app store and no update server. What does leave the home is what these services need to connect the devices and to hand out images and certificates: the names of the devices, the home line's address and the platform's host name.
+
+### 14.4 TLS up to the cluster
+
+The platform's address is served over HTTPS only (10.10). The ingress proxy, a pod of the `tailscale` namespace on the Pi, holds the certificate with its private key and ends the TLS connection. From there to Nextcloud or to a service, a request crosses the pod network of the one node in plain HTTP, inside the network policies (10.7). With Funnel off, which is the usual state, only the tailnet's devices reach the proxy, through Tailscale's encrypted tunnel.
+
+Funnel (10.10) opens the same address to the Internet. A visitor's connection then goes to one of Tailscale's Funnel relay servers, which passes it on to the proxy. Tailscale's [page on Funnel](https://tailscale.com/kb/1223/funnel) says that the "Funnel relay server cannot decrypt data sent over this proxy" and that the device which serves the address "terminates the TLS connection". Public DNS answers with the relay's address, so a visitor doesn't learn the home line's. The page also says that Funnel is in beta.
+
+**The check.** On 2027-01-01 Funnel was on in prod for about a quarter of an hour. It was switched on and off from `main` with the two applies of 10.10, and each of them changed one object, the Ingress:
+
+| | The proxy's `tailscale serve status` | Public DNS for the address (`dig` at `1.1.1.1`) | A request through the public address |
+|---|---|---|---|
+| Before | "(tailnet only)" | No answer | None: there is no address to send it to |
+| With `funnel=true` | "Funnel on", within a minute | Three IPv4 addresses about a minute later, none of them in the tailnet's range | HTTP 200 |
+| Without it again | "(tailnet only)", within two minutes | The same three addresses, still there an hour later | No answer from any of the three addresses: the connection times out or fails before TLS is set up |
+
+The request came from the laptop and was pinned to one of the public addresses, so that it crossed the Internet and Tailscale's relay instead of the tailnet. Of curl's output, these are the lines that neither name the host nor date the certificate, and of Nextcloud's answer, three of its fields:
+
+```console
+$ curl -sv --resolve "$host:443:$address" "https://$host/status.php"
+* SSL connection using TLSv1.3 / TLS_CHACHA20_POLY1305_SHA256 / X25519 / id-ecPublicKey
+*  issuer: C=US; O=Let's Encrypt; CN=YE2
+*  SSL certificate verify ok.
+< HTTP/2 200
+{"installed":true,"maintenance":false,"versionstring":"35.0.3"}
+```
+
+`GET /api/v1/collections` as alice, sent the same way, got the same TLS lines and HTTP 200 with the six collections. On a phone on mobile data, with Tailscale off, the browser opened Nextcloud's login page with its padlock.
+
+The certificate that the public address presented is the one that the proxy presents inside the tailnet: both were read with `openssl s_client` and their fingerprints are equal. The proxy generates that certificate's private key and keeps it, and Tailscale's [page on HTTPS](https://tailscale.com/kb/1153/enabling-https) says of the keys that "Tailscale never sees them". So a visitor's TLS connection ends at the proxy, inside the cluster, and the relay in between carries bytes that it can't read.
+
+Public DNS kept its records after the window. They point at Tailscale's relay servers, which pass nothing on to the proxy while Funnel is off: an hour later, the same request to each of the three addresses still got no answer.
+
+While Funnel is on, Nextcloud's login page and the services' API face the Internet, so it stays off unless a check needs it.
+
+### 14.5 What is not done
+
+- **A member's records are not erased with the account.** Nothing tells the three services that an account was removed from Nextcloud: the member's submissions and their history, questions and answers, usage and quota stay in the databases of 14.2, under the member's user name.
+- **A deleted file leaves traces.** Its name, its SHA-256 and the member who submitted it stay in `submissions`, in the event stream and in the logs. Snippets of its text stay in the answers that used it. The file itself stays in a trash bin for at least 30 days.
+- **Most records have no expiry.** The rows of 14.2 that say "No expiry" are kept for as long as the platform exists, and the event stream is never trimmed.
+- **Erasing is manual work.** Today it means deleting in Nextcloud (the files, the trash bin, the account) and then, by hand, the rows of the three databases and the entries of the stream.
+- **No backup is made** of the volumes, the databases or Terraform's state. Everything is on one SSD: if it fails, the data is lost (3.1).
+
+Prod holds demo accounts only, so none of this affects a real person today.
