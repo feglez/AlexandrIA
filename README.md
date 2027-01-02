@@ -692,7 +692,7 @@ Only months that are over (UTC) have a report: the current month or a later one 
 
 ## 7. Local environment
 
-[`compose.yaml`](compose.yaml) runs the whole platform on one machine: Nextcloud, the three services, PostgreSQL with pgvector, Redis and the LLM runtime (Ollama). It is the environment for development and tests; the deployment on the Raspberry Pi is described in section 4.5. It was tested with Docker Engine 29 and Docker Compose 5 on WSL 2 (amd64, 8 GB of RAM).
+[`compose.yaml`](compose.yaml) runs the whole platform on one machine: Nextcloud, the three services, PostgreSQL with pgvector, Redis and the LLM runtime (Ollama). It is the environment for development and tests; the deployment on the Raspberry Pi is described in section 10. It was tested with Docker Engine 29 and Docker Compose 5 on WSL 2 (amd64, 8 GB of RAM).
 
 ### 7.1 Start and stop
 
@@ -711,7 +711,7 @@ docker compose ps
 | `docker compose build` | Rebuilds the service images after a code change (the dependency layer stays cached, see 8.3) |
 | `COMPOSE_PROFILES= docker compose up -d --wait` | Starts everything except Ollama (see 7.5) |
 
-The Nextcloud web interface is at <http://localhost:8080>, and the services at `http://localhost:8081` (watchman), `:8082` (librarian) and `:8083` (observer). The endpoints of section 5 are added with their user stories, and [`tests/smoke/smoke.sh`](tests/smoke/smoke.sh) tries them against the running stack.
+The Nextcloud web interface is at <http://localhost:8080>, and the services at `http://localhost:8081` (watchman), `:8082` (librarian) and `:8083` (observer). The services have all the endpoints of section 5, and [`tests/smoke/smoke.sh`](tests/smoke/smoke.sh) tries them against the running stack.
 
 ### 7.2 Containers
 
