@@ -242,7 +242,7 @@ flowchart TB
 | observer | Python, FastAPI | Usage ledger, quotas, monthly cost-split reports | `observer` DB (usage events, aggregates, quotas, storage snapshots) |
 | PostgreSQL + pgvector | `pgvector/pgvector` image (pinned tag, e.g. `pg17`) | Relational persistence and vector similarity search; one database and one role per service | Volume on the SSD |
 | Redis | Official image | Nextcloud cache and file locking; event stream between services; short-lived auth cache | In memory (with persistence for the stream) |
-| Tailscale operator and ingress proxy | Tailscale Kubernetes operator (replaces the Traefik ingress that K3s installs by default) | Public HTTPS entry point through Funnel, TLS termination inside the cluster and path routing to Nextcloud or to each service; `/internal/*` is never exposed | — |
+| Tailscale operator and ingress proxy | Tailscale Kubernetes operator (replaces the Traefik ingress that K3s installs by default) | Public HTTPS entry point through Funnel, TLS termination inside the cluster and path routing to Nextcloud or to each service; `/internal/*` is never exposed | - |
 
 **Nextcloud accounts used by the services.** Services act on Nextcloud through a dedicated service account that owns the `Library` and quarantine folders. Sending notifications and registering webhooks require Nextcloud admin rights, so this account is an admin and its app password is stored as a Kubernetes Secret. observer only reads other members' storage usage, so it uses a separate account that is a *group sub-admin* of the members' group (least privilege).
 
@@ -1155,7 +1155,7 @@ Both namespaces of each environment start with a `default-deny` policy: no pod r
 | Policy (pods) | Ingress allowed | Egress allowed |
 |---|---|---|
 | `default-deny` (every pod of the namespace, in both namespaces) | none | none |
-| `allow-dns` (every pod of the apps namespace) | — | DNS (UDP and TCP 53) to CoreDNS in `kube-system` |
+| `allow-dns` (every pod of the apps namespace) | none | DNS (UDP and TCP 53) to CoreDNS in `kube-system` |
 | `postgres` | port 5432 from the pods `nextcloud`, `nextcloud-cron`, `nextcloud-webhooks`, `watchman`, `librarian` and `observer` of the apps namespace | none |
 | `redis` | port 6379 from the same six | none |
 | `nextcloud` | port 80 from `watchman`, `librarian`, `observer` and `bootstrap`, and from the `tailscale` namespace (the operator and its ingress proxies) | PostgreSQL, Redis |

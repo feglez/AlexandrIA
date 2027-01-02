@@ -64,7 +64,7 @@ ci: build the arm64 images on a native runner
 
 ## From user story to `main`
 
-1. Pick (or create) a GitHub Issue using the **User story** template. It must have the `user-story` label, acceptance criteria, a checklist of technical tasks, and a milestone (Hito 1–5).
+1. Pick (or create) a GitHub Issue using the **User story** template. It must have the `user-story` label, acceptance criteria, a checklist of technical tasks, and a milestone (Hito 1-5).
 2. Create a branch following the naming convention above.
 3. Commit using Conventional Commits; tick the issue checklist as tasks are completed.
 4. Open a pull request with the PR template and `Closes #<n>`.
