@@ -283,7 +283,7 @@ async def test_file_name_over_250_bytes(
         ({"collection": "Recipes"}, "collection"),
         ({"collection": ""}, "collection"),
         ({"filename": "..", "collection": "Manuals"}, "file"),
-        ({"filename": "bad‮gpj.pdf", "collection": "Manuals"}, "file"),
+        ({"filename": "bad\u202egpj.pdf", "collection": "Manuals"}, "file"),
         ({"filename": "a" * 247 + ".pdf", "collection": "Manuals"}, "file"),
         ({"content": b"", "collection": "Manuals"}, "file"),
     ],

@@ -1,10 +1,11 @@
 # AlexandrIA - a curated private cloud library
 
 [![CI](https://github.com/feglez/AlexandrIA/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/feglez/AlexandrIA/actions/workflows/ci.yml)
+[![CD](https://github.com/feglez/AlexandrIA/actions/workflows/cd.yml/badge.svg?branch=main)](https://github.com/feglez/AlexandrIA/actions/workflows/cd.yml)
 
 > Cloud-native business layer on top of a self-hosted **Nextcloud**, running on a **Raspberry Pi 4** as an on-premises private cloud (K3s).
 >
-> Lab project for *Cloud Computing: Fundamentals and Infrastructures* (2026-27). **Current status: Hito 3 - infrastructure as code and the reconciler pattern.** The platform runs on the Raspberry Pi's K3s cluster, provisioned with Terraform (section 10), and section 11 shows Terraform finding and undoing changes made by hand.
+> Lab project for *Cloud Computing: Fundamentals and Infrastructures* (2026-27). **Current status: Hito 4 - continuous deployment, drift audit, least privilege and GDPR.** The platform runs on the Raspberry Pi's K3s cluster, provisioned with Terraform (section 10). Each merge to `main` that passes CI is deployed to it after a drift audit (section 12), by an account limited to what a deployment needs (section 13). Section 14 says where the personal data is and what the outside services see.
 
 ## Table of contents
 
@@ -163,7 +164,7 @@ Overall, the household gains control over its data and low running costs in exch
 
 The architecture is shown in two diagrams: the first one shows how requests reach the platform and where each component runs, and the second one shows how the components communicate.
 
-**Deployment and request routing.** Everything inside the outer box runs on the Raspberry Pi, at home in Spain (EU). The inner boxes are the two Kubernetes namespaces: `alexandria` for the applications and `alexandria-data` for the stateful components.
+**Deployment and request routing.** Everything inside the outer box runs on the Raspberry Pi, at home in Spain (EU). The inner boxes are the two Kubernetes namespaces: `alexandria` for the applications, with Nextcloud's files, and `alexandria-data` for PostgreSQL and Redis.
 
 ```mermaid
 %%{init: {"flowchart": {"wrappingWidth": 400}}}%%
@@ -175,6 +176,7 @@ flowchart BT
         TS["Tailscale ingress proxy<br/>TLS termination · path routing"]
 
         subgraph apps["alexandria"]
+            FS[("Nextcloud files<br/>USB SSD")]
             NC["Nextcloud"]
             WM["watchman"]
             LB["librarian (RAG)"]
@@ -185,7 +187,6 @@ flowchart BT
         subgraph data["alexandria-data"]
             PG[("PostgreSQL + pgvector")]
             RD[("Redis")]
-            FS[("Nextcloud files<br/>USB SSD")]
         end
     end
 
@@ -197,7 +198,6 @@ flowchart BT
     TS -->|"/api/v1/usage<br/>/quotas, /reports"| OB
     NC ~~~ PG
     NC ~~~ RD
-    NC ~~~ FS
 ```
 
 **Communication between components.** Each arrow starts at the component that opens the communication and shows the protocol it uses. Section 4.3 describes each interaction.
@@ -241,7 +241,7 @@ flowchart TB
 | observer | Python, FastAPI | Usage ledger, quotas, monthly cost-split reports | `observer` DB (usage events, aggregates, quotas, storage snapshots) |
 | PostgreSQL + pgvector | `pgvector/pgvector` image (pinned tag, e.g. `pg17`) | Relational persistence and vector similarity search; one database and one role per service | Volume on the SSD |
 | Redis | Official image | Nextcloud cache and file locking; event stream between services; short-lived auth cache | In memory (with persistence for the stream) |
-| Tailscale operator and ingress proxy | Tailscale Kubernetes operator (replaces the Traefik ingress that K3s installs by default) | Public HTTPS entry point through Funnel, TLS termination inside the cluster and path routing to Nextcloud or to each service; `/internal/*` is never exposed | — |
+| Tailscale operator and ingress proxy | Tailscale Kubernetes operator (replaces the Traefik ingress that K3s installs by default) | Public HTTPS entry point through Funnel, TLS termination inside the cluster and path routing to Nextcloud or to each service; `/internal/*` is never exposed | - |
 
 **Nextcloud accounts used by the services.** Services act on Nextcloud through a dedicated service account that owns the `Library` and quarantine folders. Sending notifications and registering webhooks require Nextcloud admin rights, so this account is an admin and its app password is stored as a Kubernetes Secret. observer only reads other members' storage usage, so it uses a separate account that is a *group sub-admin* of the members' group (least privilege).
 
@@ -680,10 +680,10 @@ Only months that are over (UTC) have a report: the current month or a later one 
 ## 6. Engineering workflow
 
 - **Branching:** trunk-based with short-lived feature branches (`feat/...`, `fix/...`, `docs/...`, `build/...`, `ci/...`), squash-merged into a protected `main` through pull requests. Details in [CONTRIBUTING.md](CONTRIBUTING.md).
-- **Commits:** [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`, `build:` for images and compose, `ci:` for the workflow), with the service or area as scope (`feat(watchman): ...`, `feat(infra): ...` for the Terraform code).
+- **Commits:** [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`, `build:` for images and compose, `ci:` for the workflows), with the service or area as scope (`feat(watchman): ...`, `feat(infra): ...` for the Terraform code).
 - **Merging:** a pull request can only be merged once the `ci-ok` check of the CI workflow is green (section 9). [PR #24](https://github.com/feglez/AlexandrIA/pull/24) shows it: its lint job failed, the merge button stayed disabled, and it was closed without merging.
 - **Infrastructure changes:** the Terraform code of section 10 changes through pull requests too, and CI checks its format and validates it (9.2). Each change is applied first to the `lab` environment from its branch and checked there: `check-paths.sh`, the change's own checks, and `terraform plan -detailed-exitcode`, which exits with 0 when the cluster matches the code. Then the lab is destroyed. `prod` is applied only from `main`, after the merge (10.6). A change made to the cluster by hand shows up in the next `terraform plan`, and `terraform apply` undoes it (section 11).
-- **Deployment:** after every merge, CI runs again on `main` and publishes the commit's images (9.3). Once it has passed, a second workflow audits prod (`terraform plan -detailed-exitcode`) and stops if the cluster differs from the code. Otherwise it deploys the new images with a rolling update, with no manual step (section 12). The workflow deploys images and nothing else: a merged change to the Terraform code is applied to prod from the laptop, as above, and the audit holds the deployment back until it is.
+- **Deployment:** after every merge, CI runs again on `main` and publishes the commit's images (9.3). Once it has passed, a second workflow audits prod (`terraform plan -detailed-exitcode`) and stops if the cluster differs from the code. Otherwise it deploys the new images with a rolling update, with no manual step (section 12). The workflow deploys images and nothing else: a merged change to the Terraform code is applied to prod from the laptop, as above, and the audit holds the deployment back until it is. Section 12.6 links two real runs: a deployment, and one that the audit stopped.
 - **User stories:** GitHub Issues created from the [user story template](.github/ISSUE_TEMPLATE/user_story.md), labelled `user-story`, with acceptance criteria and a task checklist, and assigned to a milestone per Hito. The initial backlog is in [`docs/backlog/`](docs/backlog).
 - **Pull requests:** [PR template](.github/PULL_REQUEST_TEMPLATE.md) linking the user story it closes.
 
@@ -691,7 +691,7 @@ Only months that are over (UTC) have a report: the current month or a later one 
 
 ## 7. Local environment
 
-[`compose.yaml`](compose.yaml) runs the whole platform on one machine: Nextcloud, the three services, PostgreSQL with pgvector, Redis and the LLM runtime (Ollama). It is the environment for development and tests; the deployment on the Raspberry Pi is described in section 4.5. It was tested with Docker Engine 29 and Docker Compose 5 on WSL 2 (amd64, 8 GB of RAM).
+[`compose.yaml`](compose.yaml) runs the whole platform on one machine: Nextcloud, the three services, PostgreSQL with pgvector, Redis and the LLM runtime (Ollama). It is the environment for development and tests; the deployment on the Raspberry Pi is described in section 10. It was tested with Docker Engine 29 and Docker Compose 5 on WSL 2 (amd64, 8 GB of RAM).
 
 ### 7.1 Start and stop
 
@@ -710,7 +710,7 @@ docker compose ps
 | `docker compose build` | Rebuilds the service images after a code change (the dependency layer stays cached, see 8.3) |
 | `COMPOSE_PROFILES= docker compose up -d --wait` | Starts everything except Ollama (see 7.5) |
 
-The Nextcloud web interface is at <http://localhost:8080>, and the services at `http://localhost:8081` (watchman), `:8082` (librarian) and `:8083` (observer). The endpoints of section 5 are added with their user stories, and [`tests/smoke/smoke.sh`](tests/smoke/smoke.sh) tries them against the running stack.
+The Nextcloud web interface is at <http://localhost:8080>, and the services at `http://localhost:8081` (watchman), `:8082` (librarian) and `:8083` (observer). The services have all the endpoints of section 5, and [`tests/smoke/smoke.sh`](tests/smoke/smoke.sh) tries them against the running stack.
 
 ### 7.2 Containers
 
@@ -879,7 +879,7 @@ watchman and observer add about 76 MB of virtualenv to the base image. In librar
 | Push of a tag `v*` | The same, and the images also get the version tags |
 | Manual run (`workflow_dispatch`) | The same as a pull request |
 
-A new push to a pull request cancels the run that was in progress for it. Runs on `main` and on tags are never cancelled, so every commit on `main` gets its images. A run for a push to `main` that passes starts the CD workflow, which deploys the images that the run published (section 12).
+A new push to a pull request cancels the run that was in progress for it. Runs on `main` and on tags are never cancelled, so every commit on `main` gets its images. A run for a push to `main` that passes starts the CD workflow, which audits prod for drift and, if prod matches the code, deploys the images that the run published (section 12).
 
 ### 9.2 Jobs
 
@@ -909,7 +909,7 @@ The tools have the same pinned versions as in [CONTRIBUTING.md](CONTRIBUTING.md#
 | `sha-<first 7 characters of the commit>` | Every commit on `main` and every version tag | `sha-1a2b3c4` |
 | `X.Y.Z` and `X.Y` | A tag `vX.Y.Z` | `0.2.0` and `0.2` |
 
-There is no `latest` tag, so whoever runs an image always names the commit or the version. Each tag is a multi-arch manifest for `linux/amd64` and `linux/arm64`: `docker pull` downloads the right image on a PC and on the Raspberry Pi. The images carry the OCI labels generated by `docker/metadata-action` (source repository, revision and version), which link each package to this repository.
+There is no `latest` tag, so whoever runs an image always names the commit or the version. Prod runs the `sha-` tag of the last commit that was deployed (12.5). Each tag is a multi-arch manifest for `linux/amd64` and `linux/arm64`: `docker pull` downloads the right image on a PC and on the Raspberry Pi. The images carry the OCI labels generated by `docker/metadata-action` (source repository, revision and version), which link each package to this repository.
 
 To run the local environment with published images instead of building them, set `IMAGE_TAG` in `.env` to one of these tags and run `docker compose pull` (7.5).
 
@@ -949,6 +949,7 @@ The layers of a public cloud have an equivalent on a single K3s node:
 | Public and private subnets | `alexandria` (Nextcloud and the services, which the ingress reaches) and `alexandria-data` (PostgreSQL and Redis, which only the applications reach) |
 | Route tables and gateway | ClusterIP Services and the ingress paths |
 | Security groups, least privilege | NetworkPolicies: everything denied by default, and one policy per workload with exactly the connections it needs (10.7) |
+| IAM role of the deployment workflow | Kubernetes RBAC: the ServiceAccount `deployer` with its Roles and its ClusterRole (10.13) |
 | Compute (IaaS or PaaS running containers) | Deployments and Jobs |
 | Persistence (block storage, database) | `local-path` volumes on the USB SSD, PostgreSQL with pgvector, Redis |
 
@@ -1153,7 +1154,7 @@ Both namespaces of each environment start with a `default-deny` policy: no pod r
 | Policy (pods) | Ingress allowed | Egress allowed |
 |---|---|---|
 | `default-deny` (every pod of the namespace, in both namespaces) | none | none |
-| `allow-dns` (every pod of the apps namespace) | — | DNS (UDP and TCP 53) to CoreDNS in `kube-system` |
+| `allow-dns` (every pod of the apps namespace) | none | DNS (UDP and TCP 53) to CoreDNS in `kube-system` |
 | `postgres` | port 5432 from the pods `nextcloud`, `nextcloud-cron`, `nextcloud-webhooks`, `watchman`, `librarian` and `observer` of the apps namespace | none |
 | `redis` | port 6379 from the same six | none |
 | `nextcloud` | port 80 from `watchman`, `librarian`, `observer` and `bootstrap`, and from the `tailscale` namespace (the operator and its ingress proxies) | PostgreSQL, Redis |
@@ -1849,6 +1850,43 @@ Section 10.8 describes what keeps the requests from failing meanwhile (the readi
 
 **A re-run deploys its own commit.** When only `deploy` runs again, GitHub keeps the results of `trigger` and `audit` from the earlier attempt, so `main` is not looked at again: the job deploys the commit of its run, also when `main` has moved on. Running the `deploy` job of an older run again therefore puts that commit's images back, and the later audits accept them, because they plan with the tag that prod runs.
 
+### 12.6 Evidence
+
+Two runs show the two results of the audit. GitHub's times below are in UTC, and the ones that `rollout-check.sh` prints are the laptop's, one hour ahead.
+
+**The first deployment.** [Run 53145834668](https://github.com/feglez/AlexandrIA/actions/runs/53145834668), on 2027-01-01, started by itself when CI had passed on the merge of [#45](https://github.com/feglez/AlexandrIA/pull/45), the pull request that added the `deploy` job. The audit found no drift, and `deploy` replaced the images that prod ran with `sha-15bdb9b` in about 4 minutes, from 13:35 to 13:39. The laptop counted the failed requests meanwhile, from a few minutes before the job until a few minutes after it:
+
+```console
+$ terraform/rollout-check.sh alexandria 900
+14:31:58  started, for 900 seconds
+14:47:39  stopped
+watchman     5492 requests     0 failed
+librarian    5563 requests     0 failed
+observer     5676 requests     0 failed
+```
+
+(By the clock, the loop ran for a little longer than the 900 seconds it was given.)
+
+**A run stopped by drift.** On 2027-01-02, before the merge of [#46](https://github.com/feglez/AlexandrIA/pull/46), observer was scaled to two replicas by hand:
+
+```bash
+kubectl --context alexandria -n alexandria scale deployment observer --replicas=2
+```
+
+Once CI had passed on the merge, [run 53280878077](https://github.com/feglez/AlexandrIA/actions/runs/53280878077) started. It has two attempts:
+
+1. In [the first attempt](https://github.com/feglez/AlexandrIA/actions/runs/53280878077/attempts/1), `audit` failed and `deploy` was skipped, so prod kept its images. The log names the object that differs:
+
+   ```
+     # module.compute.kubernetes_deployment_v1.observer will be updated in-place
+   Plan: 0 to add, 1 to change, 0 to destroy.
+   Error: Drift: prod differs from the code. The log and the job summary list the objects
+   ```
+
+2. `terraform apply` from the laptop, with the tag that prod ran (10.6), changed that one object and put observer back to one replica. Then "Re-run failed jobs" started [the second attempt](https://github.com/feglez/AlexandrIA/actions/runs/53280878077/attempts/2): `audit` passed and `deploy` rolled out `sha-047a4cf`. `rollout-check.sh` ran during this attempt too, and none of its 11061 requests failed.
+
+**All the runs.** The [Actions tab](https://github.com/feglez/AlexandrIA/actions/workflows/cd.yml) lists every run of the workflow. GitHub also keeps a [list of the deployments](https://github.com/feglez/AlexandrIA/deployments/prod) to the `prod` environment, which only opens with a GitHub account. It counts every job that names the environment, so it holds the audits too, the one that failed included: a run that gets to the end adds two entries, one for `audit` and one for `deploy`.
+
 ---
 
 ## 13. Security: secrets and least privilege
@@ -1886,7 +1924,7 @@ Only `K8S_TOKEN` is a credential, and it only works from inside the tailnet. It 
 
 ### 13.3 Least privilege
 
-Each credential on the way to the cluster may do only what the workflow needs:
+Each credential on the way to the cluster may do only what the workflow needs. In a public cloud, the last row of the table would be the IAM policy of the workflow's role. Here it is Kubernetes RBAC, the Roles and the ClusterRole of 10.13:
 
 | Where | What the job may do |
 |---|---|
@@ -1895,6 +1933,21 @@ Each credential on the way to the cluster may do only what the workflow needs:
 | On the cluster | The ServiceAccount `deployer` may read what Terraform manages in prod's two namespaces, write prod's state and take its lock, patch the Deployments of the three services, and delete and create the `bootstrap` Job (10.13). The audit uses the reads and the lock. The deployment also writes the state, patches the three Deployments and replaces the Job |
 
 Issue #16 asks for an account restricted to the application namespaces. This one has two additions, each for a reason (10.13): the namespace of Terraform's state, where the plan reads the state and takes the lock, and two reads outside any namespace, the list of resource definitions and prod's ProxyClass.
+
+**Asking the cluster.** `kubectl auth can-i` tells what an account may do. These are the cluster's answers about the deployment account on 2027-01-02, asked from the laptop with the admin key and `--as=system:serviceaccount:terraform-state:deployer`:
+
+| `kubectl auth can-i` | Answer |
+|---|---|
+| `patch deployment/watchman -n alexandria` | yes |
+| `patch deployment/nextcloud -n alexandria` | no |
+| `patch ingress/alexandria -n alexandria` | no |
+| `create pods --subresource=exec -n alexandria` | no |
+| `create rolebindings.rbac.authorization.k8s.io -n alexandria` | no |
+| `patch deployment/postgres -n alexandria-data` | no |
+| `update secret/tfstate-prod-alexandria -n terraform-state` | yes |
+| `update secret/tfstate-lab-alexandria -n terraform-state` | no |
+| `get secret/operator-oauth -n tailscale` | no |
+| `get secrets -n kube-system` | no |
 
 **What the account sees.** Every password of the platform: they are in the states it can list and in the Secrets it reads, and GitHub's runner sees them at each run. These permissions limit what the account can change. They don't keep the passwords from it.
 
@@ -1906,11 +1959,13 @@ Issue #16 asks for an account restricted to the application namespaces. This one
 
 A pull request from a fork can't get a job with access to the cluster:
 
-- GitHub gives the workflows of a fork's pull request no secrets and no identity token. CI needs neither.
-- The CD workflow never runs a pull request's copy of itself: a `workflow_run` workflow always runs the copy of `cd.yml` on `main` (12.1).
-- The secrets belong to the `prod` environment, so only a job that names it reads them, and Tailscale's credential only accepts that environment's identity token.
+- GitHub gives the workflows of a fork's pull request [no secrets](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflows-in-forked-repositories) and [no write permissions](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#changing-the-permissions-in-a-forked-repository), and so no identity token, which needs `id-token: write`. CI needs neither.
+- The CD workflow never runs a pull request's copy of itself: a [`workflow_run`](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_run) workflow always runs the copy of `cd.yml` on `main` (12.1).
+- The secrets belong to the `prod` environment, so [only a job that names it](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments#environment-secrets) reads them, and Tailscale's credential only accepts that environment's identity token.
 - For the environment's rule, a `workflow_run` job always counts as `main`, whatever started the CI run. So `trigger` checks the CI run itself before any job names the environment: it succeeded, and a push to `main` in this repository started it. `trigger` holds no secret.
 - There is no self-hosted runner (12.3), so no code of a pull request ever runs on the Pi or in the home network.
+
+The [runs of the workflow](https://github.com/feglez/AlexandrIA/actions/workflows/cd.yml) up to 2027-01-02 agree with this: a push to `main` started the CI run behind each of them, and no CI run of a pull request started one. All the pull requests so far came from branches of this repository. Nobody has opened one from a fork, so that case rests on GitHub's rules above and on the checks of `trigger`.
 
 ### 13.5 Public logs
 
@@ -2002,7 +2057,7 @@ No outside service stores the members' files, the databases, the questions or th
 |---|---|---|---|
 | **Tailscale** | The private network between the members' devices and the cluster (10.10), the deployment workflow's way in (12.3) and, only while it is on, Funnel (14.4) | Its coordination server knows every device of the tailnet: by its [privacy policy](https://tailscale.com/privacy-policy), the device's name, operating system, host name, IP address and public key, and by its [security page](https://tailscale.com/security), which devices connect to which, "including public IP addresses". It also has the e-mail address of the tailnet's account. It can't read the traffic: the same page says "Tailscale does not (and cannot) inspect your traffic", and when two devices can't connect directly, a [relay](https://tailscale.com/kb/1232/derp-servers) "blindly forwards already-encrypted traffic". Tailscale's software also [sends its own logs](https://tailscale.com/kb/1011/log-mesh-traffic) to Tailscale unless it is told not to: the operator and the proxies are, with `TS_NO_LOGS_NO_SUPPORT` (10.10) | "Canada, Germany, the United States and the United Kingdom", by its privacy policy, which relies on standard contractual clauses for transfers from the EU to the US. Its [list of subprocessors](https://tailscale.com/dpa-subprocessors) places the relays' hosts in the United States and the European Economic Area |
 | **Let's Encrypt** | The certificate of the platform's address, which the ingress proxy requests by itself (10.10) | The host name, and the address that the request comes from, which is the home line's: its [privacy policy](https://letsencrypt.org/privacy/) lists the IP addresses of the requests and full logs of them, kept for at least two years. It publishes every certificate in the public [Certificate Transparency logs](https://letsencrypt.org/docs/ct-logs/), so the name `<name>.<tailnet>.ts.net` is public. It never has the private key ([FAQ](https://letsencrypt.org/docs/faq/)) | In the "jurisdictions where we and our service providers store or process data, including the United States", by its privacy policy. It is a service of the Internet Security Research Group, of California |
-| **GitHub** | The repository, the runners of CI and of the deployment workflow (sections 9 and 12), the secrets of the `prod` environment, and the registry that the Pi pulls the three services' images from (9.3) | The code, which is public and holds no personal data. The runner of a deployment reads Terraform's state and the platform's passwords at each run, and as a device of the tailnet it learns about the Pi what any device that may reach it learns: its name and the addresses it answers at, the home line's among them. Each runner is [a new virtual machine](https://docs.github.com/en/actions/concepts/runners/github-hosted-runners). The six secrets are [encrypted before they reach GitHub](https://docs.github.com/en/actions/concepts/security/secrets), which decrypts them for the job. Anyone with a GitHub account can [read the runs' logs](https://docs.github.com/en/actions/how-tos/monitor-workflows/use-workflow-run-logs), and the workflows keep names, addresses and passwords out of them. When the Pi pulls an image, [without an account](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry), the registry sees the home line's address | By its [privacy statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement), "in a variety of locations, including your local region, the United States", with standard contractual clauses and the EU-U.S. Data Privacy Framework for the transfers. The runners are virtual machines at Microsoft Azure or Amazon Web Services, and its page names no region |
+| **GitHub** | The repository, the runners of CI and of the deployment workflow (sections 9 and 12), the secrets of the `prod` environment, and the registry that the Pi pulls the three services' images from (9.3) | The code, which is public and holds no personal data. The runner of a deployment reads Terraform's state and the platform's passwords at each run, and as a device of the tailnet it learns about the Pi what any device that may reach it learns: its name and the addresses it answers at, the home line's among them. Each runner is [a new virtual machine](https://docs.github.com/en/actions/concepts/runners/github-hosted-runners). The six secrets (13.2) are [encrypted before they reach GitHub](https://docs.github.com/en/actions/concepts/security/secrets), which decrypts them for the job. Anyone with a GitHub account can [read the runs' logs](https://docs.github.com/en/actions/how-tos/monitor-workflows/use-workflow-run-logs), and the workflows keep names, addresses and passwords out of them (13.5). When the Pi pulls an image, [without an account](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry), the registry sees the home line's address | By its [privacy statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement), "in a variety of locations, including your local region, the United States", with standard contractual clauses and the EU-U.S. Data Privacy Framework for the transfers. The runners are virtual machines at Microsoft Azure or Amazon Web Services, and its page names no region |
 | **Docker Hub** | The images of Nextcloud, PostgreSQL, Redis and Ollama, and the busybox of the check scripts, which the Pi pulls without an account | The home line's address and the images it pulls: Docker Hub [limits the pulls](https://docs.docker.com/docker-hub/usage/) of clients without an account by IP address, and Docker's [privacy policy](https://www.docker.com/legal/docker-privacy-policy/) lists the IP address among what it collects | Its services are "based and provided primarily in the U.S.", by its privacy policy, with the Data Privacy Framework and standard contractual clauses for the transfers |
 | **Ollama** | The language model, which the `ollama` pod downloads once, when the `ollama-pull` Job asks for it (10.8) | The home line's address and the model: its [privacy policy](https://ollama.com/privacy) lists the IP address and "Model download metadata". By Ollama's [FAQ](https://docs.ollama.com/faq), the questions and the passages that librarian sends to the model stay in the pod: "Ollama runs locally. We don't see your prompts or data when you run locally." The network policies don't enforce it, because the `ollama` pod keeps its way out to the Internet on port 443 after the download (10.7) | "Data may be transferred to and processed in the United States" |
 | **Hugging Face** | The embedding model, which is downloaded when CI builds librarian's image (8.6) | GitHub's runner, and never the Pi or a member: the image holds the model and runs with `HF_HUB_OFFLINE=1` | "The Company and its servers are located in the United States", by its [privacy policy](https://huggingface.co/privacy), whose list of providers also names hosts in France |
@@ -2039,7 +2094,7 @@ $ curl -sv --resolve "$host:443:$address" "https://$host/status.php"
 
 The certificate that the public address presented is the one that the proxy presents inside the tailnet: both were read with `openssl s_client` and their fingerprints are equal. The proxy generates that certificate's private key and keeps it, and Tailscale's [page on HTTPS](https://tailscale.com/kb/1153/enabling-https) says of the keys that "Tailscale never sees them". So a visitor's TLS connection ends at the proxy, inside the cluster, and the relay in between carries bytes that it can't read.
 
-Public DNS kept its records after the window. They point at Tailscale's relay servers, which pass nothing on to the proxy while Funnel is off: an hour later, the same request to each of the three addresses still got no answer.
+Public DNS kept its records after the window. They point at Tailscale's relay servers, which pass nothing on to the proxy while Funnel is off: an hour later, the same request to each of the three addresses still got no answer. By the next morning the records were gone, without anything being done about them.
 
 While Funnel is on, Nextcloud's login page and the services' API face the Internet, so it stays off unless a check needs it.
 

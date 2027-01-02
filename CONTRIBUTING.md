@@ -23,12 +23,12 @@ The project follows a **trunk-based workflow with short-lived feature branches**
 | `test/`     | Tests only                                        | `test/7-search-integration`           |
 | `chore/`    | Maintenance (dependencies, configuration)         | `chore/bump-fastapi`                  |
 | `build/`    | Container images, compose, build configuration    | `build/12-local-environment`          |
-| `ci/`       | Continuous integration workflow                   | `ci/13-continuous-integration`        |
+| `ci/`       | GitHub Actions workflows (CI and CD)              | `ci/13-continuous-integration`        |
 
 ### Merge policy
 
 - PRs are merged with **squash merge**, so each PR becomes one Conventional Commit on `main`.
-- A PR must reference the user story it implements (`Closes #<n>`).
+- A PR must reference the user story it implements: `Closes #<n>`, or `Refs #<n>` if more PRs of the same story follow.
 - The CI workflow must be green before merging. Its `ci-ok` job fails unless every other job passed (see [README section 9](README.md#9-continuous-integration)).
 - A merge to `main` is deployed. CI runs again on `main` and publishes the commit's images. When it passes, the CD workflow audits prod (`terraform plan -detailed-exitcode`, which stops the run if the cluster differs from the code of the merged commit) and then deploys those images with a rolling update (see [README section 12](README.md#12-continuous-deployment)). It deploys images only, so a change to the Terraform code is applied to prod from the laptop right after its merge: the audit stops the deployment until then.
 
@@ -64,10 +64,10 @@ ci: build the arm64 images on a native runner
 
 ## From user story to `main`
 
-1. Pick (or create) a GitHub Issue using the **User story** template. It must have the `user-story` label, acceptance criteria, a checklist of technical tasks, and a milestone (Hito 1–5).
+1. Pick (or create) a GitHub Issue using the **User story** template. It must have the `user-story` label, acceptance criteria, a checklist of technical tasks, and a milestone (Hito 1-5).
 2. Create a branch following the naming convention above.
 3. Commit using Conventional Commits; tick the issue checklist as tasks are completed.
-4. Open a pull request with the PR template and `Closes #<n>`.
+4. Open a pull request with the PR template and `Closes #<n>` (or `Refs #<n>`, as the merge policy says).
 5. Once the checklist is complete and CI is green, squash-merge and delete the branch.
 
 ## Local development
