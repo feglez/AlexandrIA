@@ -164,7 +164,7 @@ Overall, the household gains control over its data and low running costs in exch
 
 The architecture is shown in two diagrams: the first one shows how requests reach the platform and where each component runs, and the second one shows how the components communicate.
 
-**Deployment and request routing.** Everything inside the outer box runs on the Raspberry Pi, at home in Spain (EU). The inner boxes are the two Kubernetes namespaces: `alexandria` for the applications and `alexandria-data` for the stateful components.
+**Deployment and request routing.** Everything inside the outer box runs on the Raspberry Pi, at home in Spain (EU). The inner boxes are the two Kubernetes namespaces: `alexandria` for the applications, with Nextcloud's files, and `alexandria-data` for PostgreSQL and Redis.
 
 ```mermaid
 %%{init: {"flowchart": {"wrappingWidth": 400}}}%%
@@ -176,6 +176,7 @@ flowchart BT
         TS["Tailscale ingress proxy<br/>TLS termination · path routing"]
 
         subgraph apps["alexandria"]
+            FS[("Nextcloud files<br/>USB SSD")]
             NC["Nextcloud"]
             WM["watchman"]
             LB["librarian (RAG)"]
@@ -186,7 +187,6 @@ flowchart BT
         subgraph data["alexandria-data"]
             PG[("PostgreSQL + pgvector")]
             RD[("Redis")]
-            FS[("Nextcloud files<br/>USB SSD")]
         end
     end
 
@@ -198,7 +198,6 @@ flowchart BT
     TS -->|"/api/v1/usage<br/>/quotas, /reports"| OB
     NC ~~~ PG
     NC ~~~ RD
-    NC ~~~ FS
 ```
 
 **Communication between components.** Each arrow starts at the component that opens the communication and shows the protocol it uses. Section 4.3 describes each interaction.
